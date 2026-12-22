@@ -19,4 +19,12 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 
-exec python3 -m clippy.launcher "$@"
+# Not `python3 -m`: that searches the current directory before PYTHONPATH, so
+# running an installed clippy inside a checkout would load the checkout's code.
+exec python3 -c '
+import sys
+sys.path[:] = [p for p in sys.path if p]
+sys.argv[0] = "clippy"
+from clippy.launcher import main
+sys.exit(main())
+' "$@"

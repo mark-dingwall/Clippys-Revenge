@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -12,6 +13,7 @@ from clippy.effects import discover_effects
 from clippy.launcher import (
     _escape_toml_string,
     _parse_effect_names,
+    _stage_unified_runner,
     ensure_executable,
     find_tattoy,
     generate_config,
@@ -77,21 +79,76 @@ class TestEnsureExecutable:
         script = tmp_path / "test.py"
         script.write_text('"""docstring"""\nimport sys\n')
         ensure_executable(script)
-        assert script.read_text().startswith("#!/usr/bin/env python3\n")
+        assert script.read_text().startswith(f"#!{sys.executable}\n")
         assert '"""docstring"""' in script.read_text()
 
     def test_preserves_existing_shebang(self, tmp_path):
         script = tmp_path / "test.py"
-        script.write_text("#!/usr/bin/env python3\nimport sys\n")
+        script.write_text(f"#!{sys.executable}\nimport sys\n")
         ensure_executable(script)
-        assert script.read_text().count("#!/usr/bin/env python3") == 1
+        assert script.read_text().count(f"#!{sys.executable}") == 1
 
     def test_sets_executable(self, tmp_path):
         script = tmp_path / "test.py"
-        script.write_text("#!/usr/bin/env python3\n")
+        script.write_text(f"#!{sys.executable}\n")
         script.chmod(0o644)
         ensure_executable(script)
         assert script.stat().st_mode & stat.S_IXUSR
+
+    def test_writes_sys_executable_shebang(self, tmp_path):
+        script = tmp_path / "noshebang.py"
+        script.write_text("print('hi')\n")
+        ensure_executable(script)
+        first_line = script.read_text().splitlines()[0]
+        assert first_line == f"#!{sys.executable}"
+
+    def test_rewrites_stale_env_shebang(self, tmp_path):
+        # Plugins shipped with #!/usr/bin/env python3 must be normalized to
+        # the absolute interpreter so tattoy spawns them under the same Python.
+        script = tmp_path / "plugin.py"
+        script.write_text("#!/usr/bin/env python3\nimport sys\n")
+        ensure_executable(script)
+        text = script.read_text()
+        assert text.startswith(f"#!{sys.executable}\n")
+        assert "import sys" in text
+        # Original shebang gone; new one not duplicated
+        assert text.count("#!") == 1
+
+    def test_interpreter_path_with_spaces_uses_env(self, tmp_path):
+        # A shebang line can't quote its interpreter, so a space would split it.
+        script = tmp_path / "plugin.py"
+        script.write_text("import sys\n")
+        with mock.patch("clippy.launcher.sys.executable", "/My Apps/bin/python3"):
+            ensure_executable(script)
+        assert script.read_text() == "#!/usr/bin/env python3\nimport sys\n"
+
+
+class TestStageUnifiedRunner:
+    def test_replaces_atomically(self):
+        """A second launch must never see a half-written plugin."""
+        runner = Path(_stage_unified_runner())
+        original = runner.read_text()
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            # The live file is intact and the new one complete before the swap.
+            seen.append((runner.read_text(), Path(src).read_text(), os.access(src, os.X_OK)))
+            real_replace(src, dst)
+
+        with mock.patch("clippy.launcher.os.replace", side_effect=spy):
+            _stage_unified_runner()
+        assert seen == [(original, original, True)]
+        assert [p.name for p in runner.parent.iterdir()] == ["unified_runner.py"]
+
+    def test_failed_staging_keeps_old_copy_and_cleans_up(self):
+        runner = Path(_stage_unified_runner())
+        original = runner.read_text()
+        with mock.patch("clippy.launcher.os.replace", side_effect=OSError("nope")), \
+             pytest.raises(OSError):
+            _stage_unified_runner()
+        assert runner.read_text() == original
+        assert [p.name for p in runner.parent.iterdir()] == ["unified_runner.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +311,7 @@ class TestMain:
     def test_launch_execs_tattoy(self, tmp_path):
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp") as mock_exec:
             main(["--effects", "fire"])
@@ -268,7 +325,7 @@ class TestMain:
     def test_command_passthrough(self):
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml") as mock_gen, \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", "fire", "--", "vim", "file.txt"])
@@ -305,7 +362,7 @@ class TestMain:
     def test_launch_uses_unified_runner(self):
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml") as mock_gen, \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", "fire"])
@@ -317,7 +374,7 @@ class TestMain:
         """When no --effects flag, CLIPPY_EFFECTS is NOT set in env."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             os.environ["CLIPPY_EFFECTS"] = "stale"
@@ -331,7 +388,7 @@ class TestMain:
         """--effects fire sets CLIPPY_EFFECTS=fire in env."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", "fire"])
@@ -368,7 +425,7 @@ class TestMain:
         """--effects fire,grove sets CLIPPY_EFFECTS=fire,grove."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", "fire,grove"])
@@ -379,7 +436,7 @@ class TestMain:
         """--effects fire,fire,grove deduplicates to fire,grove."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", "fire,fire,grove"])
@@ -390,7 +447,7 @@ class TestMain:
         """--effects ' fire , grove ' strips whitespace."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             main(["--effects", " fire , grove "])
@@ -401,7 +458,7 @@ class TestMain:
         """--effects fire,bogus warns but continues with fire only."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             result = main(["--effects", "fire,bogus"])
@@ -415,7 +472,7 @@ class TestMain:
         """--optimised off skips native build."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch("clippy.launcher._try_build_native") as mock_build, \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
@@ -427,7 +484,7 @@ class TestMain:
         """--optimised on with native available proceeds."""
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher.ensure_executable"), \
+             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
              mock.patch.dict("sys.modules", {"clippy_native": mock.MagicMock()}), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
