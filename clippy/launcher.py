@@ -749,7 +749,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
         input()
 
-    os.execvp(tattoy_path, [tattoy_path, "--config-dir", config_path])
+    tattoy_argv = [tattoy_path, "--config-dir", config_path]
+
+    from clippy import color_compat
+    if color_compat.needs_conversion():
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return color_compat.run(tattoy_argv)
+
+    os.execvp(tattoy_path, tattoy_argv)
     return 0  # unreachable, but keeps the type checker happy
 
 

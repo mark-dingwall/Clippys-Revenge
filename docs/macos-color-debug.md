@@ -13,27 +13,42 @@ Tattoy hides plugin errors, so nothing was reported. There were two causes:
 - `bin/clippy` used `python3 -m clippy.launcher`, which prefers a `clippy/` folder in the current
   directory. Running an installed `clippy` inside a checkout used the checkout's code.
 
-## Black-and-white effects (cause unconfirmed)
+## Black-and-white effects in Apple's Terminal (worked around)
 
-Effects were once reported as black and white under tattoy in a Mac terminal, while the demos
-were in colour.
+Effects were in colour with `--demo`, but black and white under tattoy.
 
-### What is confirmed
+- **Cause:** tattoy writes colours with colons, `ESC[38:2::R:G:Bm`. Terminal skips the colons, so it
+  reads one meaningless number and ignores it. Demo mode uses the older semicolon form,
+  `ESC[38;2;R;G;Bm`, which Terminal does read.
+- **Workaround:** in Terminal, `clippy` runs tattoy inside a pseudo-terminal and rewrites its colour
+  codes with semicolons (`clippy/color_compat.py`). Other terminals still launch tattoy directly.
+- **Not the cause:** `COLORTERM`. Tattoy sets it to `truecolor` itself (`run.rs`), and no tattoy
+  setting changes the colour format.
 
-- **`COLORTERM` is not the cause.** Tattoy sets `COLORTERM=truecolor` itself at startup (`run.rs`),
-  and its output is in full colour whether or not the variable was set beforehand.
-- **Tattoy and the demos write colours differently.** Tattoy uses the colon form,
-  `ESC[38:2::R:G:Bm`. Demo mode uses the older semicolon form, `ESC[38;2;R;G;Bm`.
-- **Some terminals only read the semicolon form.** That is the maintainer's explanation for the
-  same symptom in `xst`: [tattoy #105](https://github.com/tattoy-org/tattoy/issues/105).
+### When it switches on
 
-### What is not confirmed
+Only when `TERM_PROGRAM=Apple_Terminal` and `COLORTERM=truecolor`. Terminal sets `COLORTERM` only
+when its full-colour support is active. Without that support (older macOS versions, or a profile not
+declared as `xterm-256color`), the rewritten codes would show up as blinking or inverted text.
 
-Whether Apple's Terminal reads the colon form. Run this in it, outside `clippy`:
+```bash
+CLIPPY_COLOR_COMPAT=off clippy   # never convert
+CLIPPY_COLOR_COMPAT=on clippy    # always convert, e.g. over SSH from Terminal
+```
+
+`on` also suits other terminals with this problem, as long as they read the semicolon form. To check
+one, run this in it, outside `clippy`. Conversion helps if only `SEMICOLONS` is orange:
 
 ```bash
 printf '\033[38:2::255:80:0mCOLONS\033[0m  \033[38;2;255;80;0mSEMICOLONS\033[0m\n'
 ```
 
-- **Both words orange:** the colon form works, so look for another cause.
-- **Only `SEMICOLONS` orange:** this is the cause. Use another terminal, or fix it in tattoy.
+### Cost
+
+With fire burning on a 200x60 screen (Apple M6, no Rust module), the converter used 0.7% of a CPU
+core, next to about 20% each for fire and tattoy. The frame rate did not change.
+
+### When it can go
+
+Once tattoy can write the semicolon form itself. Its maintainer has suggested a setting for that:
+[tattoy #105](https://github.com/tattoy-org/tattoy/issues/105).

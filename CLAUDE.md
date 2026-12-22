@@ -74,6 +74,7 @@ Note: Python might be invoked either with `python3` or `python`, depending on th
 ```
 User runs `clippy` CLI
   → launcher.py detects tattoy, generates tattoy.toml, execs tattoy
+    (in Apple's Terminal, color_compat.py runs tattoy in a pty and rewrites its colours)
     → tattoy spawns effect plugins as subprocesses
       → each plugin reads JSON from stdin, writes JSON to stdout
 ```
@@ -92,6 +93,7 @@ User runs `clippy` CLI
 - `clippy/theme_browser.py` — Interactive TUI theme browser using alternate screen buffer and raw terminal input (`tty`/`termios`). Arrow keys navigate, `/` enters search mode (substring filter), Enter selects and applies, `q`/Escape quits. Falls back to simple numbered list when raw terminal is unavailable (piped stdin, dumb terminal). **Important:** All TUI output uses `\r\n` (not bare `\n`) because raw terminal mode disables the kernel's LF→CRLF translation.
 - `clippy/themes_data.json` — 35 curated themes in standard terminal color scheme JSON format (Tokyo Night, Dracula, Catppuccin x4, Nord, Gruvbox x2, Solarized x2, One Dark/Light, Monokai, Rose Pine x3, Kanagawa, Material, Ayu x2, Everforest x2, GitHub x2, Tomorrow Night, Nightfox, Palenight, Tokyonight Storm, Zenburn, Synthwave 84, Horizon Dark, Cobalt2, Poimandres, Snazzy).
 - `clippy/launcher.py` — CLI entry point. Discovers effects, generates tattoy config, execs tattoy. Uses `unified_runner.py` as the single plugin entry point (no separate mascot plugin), copied to `~/.cache/clippys-revenge/` on each launch by `_stage_unified_runner()`. **Never run a script from inside `clippy/` directly:** that folder becomes `sys.path[0]` and `types.py` shadows the stdlib `types` module. Supports `--version`/`-V`, `--shake off|N`, `--sleep-only`, `--startup-pause`, `--theme NAME`, `--themes`, `--theme-list`, `--theme-import PATH`, `--theme-reset` flags. Configures ALT+T as tattoy keybinding to toggle effects on/off. Shell fallback chain: `$SHELL → shutil.which("bash") → /bin/sh`.
+- `clippy/color_compat.py` — Runs tattoy in a pseudo-terminal and rewrites its colon-form colours (`38:2::R:G:B`) as semicolons, for terminals that only read those. The user's whole session passes through `run()`, so it must never lose input, hang, or leave the terminal in raw mode. `convert()` is pure; `needs_conversion()` decides when to use it. Test `run()` in a child process, as `tests/test_color_compat.py` does: it takes over fds 0/1 and signal handlers.
 - `clippy/demo.py` — ANSI terminal renderer for `--demo` mode (no tattoy required). Accepts an optional `DemoTheme` parameter; defaults to `default_demo_theme()` when no theme is active. Effects emit full frames, so `demo_run()` restores the template under any cell missing from the latest frame.
 - `clippy/ide_template.py` — Generates a fake VS Code-style Python editor background for `--demo` mode. Effects render on top, visually destroying the code.
 - `bin/clippy` — Shell wrapper that sets `PYTHONPATH` and runs `clippy.launcher.main()` via `python3 -c`. Not `python3 -m`, which would load the `clippy/` package from the current directory first.
@@ -132,6 +134,7 @@ The golden files in `tests/golden/` are the source of truth for wire format.
 - `CLIPPY_EFFECTS` env var (comma-separated) tells `unified_runner.py` which effect(s) to load
 - `CLIPPY_INTERVAL` env var overrides idle time between effect cycles (default `300` = 5 min)
 - `CLIPPY_FORCE_PYTHON` env var (`1`/`true`/`yes`) disables native module dispatch
+- `CLIPPY_COLOR_COMPAT` env var — `on`/`off` forces colour conversion on or off. By default it is on only when `TERM_PROGRAM=Apple_Terminal` and `COLORTERM=truecolor`
 - `CLIPPY_NO_TOAST` env var (`1`/`true`/`yes`) suppresses the startup mode toast
 - `CLIPPY_SHAKE` env var — `off` to disable cursor-shake detection, or a positive integer to set reversal threshold (default `5`)
 - `CLIPPY_SLEEP_ONLY` env var (`1`/`true`/`yes`) — screensaver mode: any `PTYUpdate` or `TTYResize` restarts the idle countdown (`UnifiedEffect._reset_idle()`), and the WATCHING shake-summon is disabled. Read at call time in `UnifiedEffect.__init__` (not module level — module-level reads break `monkeypatch.setenv` in tests). No-op in demo mode. Sleep-only timing uses the effective FPS, rounds the interval up, and accounts for the harness's immediate post-dispatch tick so an effect never fires early. The windup is only observable when `CLIPPY_INTERVAL > 10`; shorter intervals may skip directly to the highest elapsed phase
