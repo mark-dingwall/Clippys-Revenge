@@ -93,7 +93,7 @@ py_minor="${py_version##*.}"
 if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 10 ]; }; then
     err "Python 3.10+ required (found $py_version)."
     if [[ "${OSTYPE:-}" == darwin* ]]; then
-        err "On macOS:  brew install python@3.11"
+        err "On macOS:  brew install python"
     fi
     exit 1
 fi
@@ -121,7 +121,10 @@ if [ -n "$tattoy_bin" ]; then
     ok "tattoy found at $tattoy_bin"
 else
     warn "tattoy not found (needed at runtime, not for install)."
-    if command -v cargo &>/dev/null; then
+    if [[ "${OSTYPE:-}" == darwin* ]] && command -v brew &>/dev/null; then
+        info "Install tattoy before running clippy:"
+        info "  brew install tattoy-org/tap/tattoy"
+    elif command -v cargo &>/dev/null; then
         answer="n"
         printf '    Install tattoy via cargo? [Y/n] '
         { read -r answer </dev/tty; } 2>/dev/null || true
@@ -154,6 +157,7 @@ if [ "$LOCAL" = true ]; then
             exit 1
         fi
     fi
+    mkdir -p "$(dirname "$INSTALL_DIR")"
     if ! cp -r "$SCRIPT_DIR" "$INSTALL_DIR"; then
         err "Failed to copy files to $INSTALL_DIR."
         exit 1
@@ -214,7 +218,17 @@ case ":$PATH:" in
         warn "$BIN_DIR is not on your PATH."
         case "$(basename "${SHELL:-/bin/bash}")" in
             zsh)  rc_file="$HOME/.zshrc" ;;
-            *)    rc_file="$HOME/.bashrc" ;;
+            *)
+                rc_file="$HOME/.bashrc"
+                # macOS terminals open login shells, which skip .bashrc.
+                if [[ "${OSTYPE:-}" == darwin* ]]; then
+                    rc_file="$HOME/.bash_profile"
+                    # Creating .bash_profile would hide an existing .profile.
+                    if [ ! -e "$rc_file" ] && [ -e "$HOME/.profile" ]; then
+                        rc_file="$HOME/.profile"
+                    fi
+                fi
+                ;;
         esac
         export_line='export PATH="$HOME/.local/bin:$PATH"'
         if [ -t 0 ] || [ -r /dev/tty ]; then

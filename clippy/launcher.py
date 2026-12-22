@@ -698,6 +698,9 @@ def main(argv: list[str] | None = None) -> int:
     # Require tattoy
     tattoy_path = find_tattoy()
     if tattoy_path is None:
+        install_cmd = "cargo install tattoy"
+        if sys.platform == "darwin" and shutil.which("brew"):
+            install_cmd = "brew install tattoy-org/tap/tattoy"
         _print_clippy_message(
             "It looks like you're trying to launch Clippy!",
             [
@@ -708,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
                 "",
                 "Install tattoy for the full experience:",
                 "  https://tattoy.sh",
-                "  Or:  cargo install tattoy",
+                f"  Or:  {install_cmd}",
             ],
         )
         return 1
