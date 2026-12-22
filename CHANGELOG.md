@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Clippy appears again under tattoy on Python 3.15**: the plugin crashed at startup because `clippy/types.py` shadowed the standard library's `types` module.
+- **Colour in Apple's Terminal**: effects were black and white under tattoy because Terminal can't read its colour codes. Clippy now converts them there. `CLIPPY_COLOR_COMPAT=off` turns this off, and `on` forces it for other terminals.
 - **Installed `clippy` always runs the installed code**, even from inside a checkout.
 - **Demo mode no longer smears**: cells that invaders and grove move out of are restored.
 - **macOS installs**: `install.sh --from-local` works in an empty home folder, and the Python, tattoy and shell startup file suggestions now suit macOS.

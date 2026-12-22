@@ -49,7 +49,7 @@ The Python that ships with Apple's command line tools is too old, so use [Homebr
 brew install python tattoy-org/tap/tattoy
 ```
 
-Then install Clippy as above. If effects are in colour with `--demo` but not under tattoy, see the [macOS notes](docs/macos-color-debug.md).
+Then install Clippy as above. In Apple's Terminal, Clippy converts tattoy's colours to a form it can show. If that causes trouble, turn it off with `CLIPPY_COLOR_COMPAT=off clippy`. See the [macOS notes](docs/macos-color-debug.md).
 
 For better performance on larger terminals, see [Optional: Rust Acceleration](#optional-rust-acceleration) below.
 
@@ -151,7 +151,7 @@ Themes affect the tattoy terminal palette (ANSI colors 0-15, foreground, backgro
 While running under tattoy, press **ALT+T** (Option+T on a Mac) to toggle effects on/off. If your Mac terminal types `†` instead, turn on its "use Option as Meta" setting.
 
 > [!WARNING]
-> Don't let scripts, terminal multiplexers or AI agents send text to a terminal running tattoy. Tattoy 0.1.8 can repeat input that arrives all at once, so **one command may run many times**. Normal typing and bracketed paste (what most terminals use) are fine.
+> Don't let scripts, terminal multiplexers or AI agents send text to a terminal running tattoy. Tattoy 0.1.8 can repeat input that arrives all at once, so **one command may run many times**. Normal typing and short pastes are fine, but very long pastes (around 100 lines) can lose or repeat lines, or leave the session stuck.
 
 Clippy cycles through effects on a timer (default 5 minutes, configurable via `CLIPPY_INTERVAL`). You can alter this by quickly shaking your cursor left and right (e.g. spamming the left/right arrows):
 
