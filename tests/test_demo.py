@@ -1,6 +1,8 @@
 """Tests for clippy.demo — ANSI helpers, render_frame, and demo_run."""
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from clippy.demo import (
@@ -493,3 +495,79 @@ class TestAlphaBlending:
     def test_alpha_zero_produces_black(self):
         result = color_to_fg((1.0, 1.0, 1.0, 0.0))
         assert result == "\033[38;2;0;0;0m"
+
+
+# ---------------------------------------------------------------------------
+# Restoring cells an effect has moved out of
+# ---------------------------------------------------------------------------
+
+_ANSI = re.compile(r"\033\[([0-9;?]*)([A-Za-z])|(.)", re.S)
+
+
+def _screen(text: str) -> dict[tuple[int, int], tuple[str, str]]:
+    """Replay ANSI output into {(x, y): (character, style)}."""
+    screen: dict[tuple[int, int], tuple[str, str]] = {}
+    x = y = 0
+    style = ""
+    for match in _ANSI.finditer(text):
+        params, command, char = match.groups()
+        if char is not None:
+            screen[(x, y)] = (char, style)
+            x += 1
+        elif command == "H":
+            row, col = params.split(";")
+            x, y = int(col) - 1, int(row) - 1
+        elif command == "m":
+            style = "" if params == "0" else style + match.group()
+    return screen
+
+
+class _ScriptedEffect(_SimpleEffect):
+    """Emits one prepared list of outputs per tick, then finishes."""
+
+    def __init__(self, frames):
+        self._frames = list(frames)
+
+    def on_pty_update(self, update):
+        pass
+
+    def tick(self):
+        return self._frames.pop(0)
+
+    @property
+    def is_done(self):
+        return not self._frames
+
+
+def _play(frames) -> dict[tuple[int, int], tuple[str, str]]:
+    written: list[str] = []
+    demo_run(
+        _ScriptedEffect(frames), 80, 24,
+        clock=lambda: 0.0, sleep=lambda _: None,
+        writer=written.append, flush=lambda: None,
+    )
+    return _screen("".join(written))
+
+
+def _dot(x, y):
+    return OutputCells(cells=[
+        Cell(character="@", coordinates=(x, y), fg=(1.0, 0.0, 0.0, 1.0), bg=None),
+    ])
+
+
+class TestRestoresVacatedCells:
+    # (30, 10) and (31, 10) sit over the fake editor's code area.
+
+    def test_moving_cell_leaves_no_trail(self):
+        background = _play([[]])
+        screen = _play([[_dot(30, 10)], [_dot(31, 10)]])
+        assert screen[(31, 10)][0] == "@"
+        assert screen[(30, 10)] == background[(30, 10)]
+
+    def test_empty_frame_clears_effect(self):
+        assert _play([[_dot(30, 10)], []]) == _play([[]])
+
+    def test_vacated_text_and_pixels_restored(self):
+        text = OutputText(text="hey", coordinates=(20, 8), fg=(1.0, 1.0, 1.0, 1.0), bg=None)
+        pixel = OutputPixels(pixels=[Pixel(coordinates=(40, 25), color=(0.0, 1.0, 0.0, 1.0))])
+        assert _play([[text, pixel], []]) == _play([[]])
