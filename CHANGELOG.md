@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Clippy appears again under tattoy on Python 3.15**: the plugin crashed at startup because `clippy/types.py` shadowed the standard library's `types` module.
+- **Installed `clippy` always runs the installed code**, even from inside a checkout.
+- **Demo mode no longer smears**: cells that invaders and grove move out of are restored.
+- **macOS installs**: `install.sh --from-local` works in an empty home folder, and the Python, tattoy and shell startup file suggestions now suit macOS.
 - **`--sleep-only` screensaver mode**: effects fire only after the terminal has been genuinely idle for the full `CLIPPY_INTERVAL`. Any screen activity (typing or background output) restarts the countdown, including mid-windup, and the cursor-shake summon is disabled. Shaking to cancel a *running* effect is unchanged. Also settable via `CLIPPY_SLEEP_ONLY=1`; no-op in `--demo`.
 
 ## 1.0.0
