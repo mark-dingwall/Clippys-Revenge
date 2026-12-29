@@ -18,6 +18,12 @@ def _neutral_terminal(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_native_build(monkeypatch):
+    """Stop launcher tests building and installing the Rust module for real."""
+    monkeypatch.setattr("clippy.launcher._try_build_native", lambda: False)
+
+
 @pytest.fixture
 def sample_pty_update_json():
     return '{"pty_update": {"size": [80, 24], "cells": [{"character": "A", "coordinates": [0, 0], "fg": [1.0, 1.0, 1.0, 1.0], "bg": [0.0, 0.0, 0.0, 1.0]}]}}'
