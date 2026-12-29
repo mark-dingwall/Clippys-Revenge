@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- **Rust acceleration works with Homebrew's Python, and officially supports Python 3.15**: Clippy keeps the module it builds in its own cache instead of installing it into your Python. A failed build is no longer repeated at every launch, `--optimised on` builds the module if needed, and `--optimised off` now turns it off in the tattoy plugin and demos too. Building needs Rust 1.85 or newer.
-- **Security: Clippy no longer runs a `pip.py` from the current folder** when it fetches maturin.
+- **Effects use about a quarter of the CPU they did**, and waiting beside a busy terminal costs almost nothing. They look the same as before, except that fire now looks the same for everyone: the Rust module drew a slightly different one.
+- **The Rust module is gone**, because plain Python is now faster than it was. `--optimised`, `CLIPPY_FORCE_PYTHON` and `CLIPPY_NO_TOAST` have gone with it, so remove `--optimised` from any alias or script. If 1.0.0 built the module, `python3 -m pip uninstall clippy-native` removes it.
+- **Updating works again if 1.0.0 built the Rust module**: the build changed a file that stopped the installer updating.
+- **Security: Clippy no longer runs a `pip.py` from the current folder.** The Rust build did that when it fetched maturin, and the build has gone.
 - **Clippy appears again under tattoy on Python 3.15**: the plugin crashed at startup because `clippy/types.py` shadowed the standard library's `types` module.
 - **Colour in Apple's Terminal**: effects were black and white under tattoy because Terminal can't read its colour codes. Clippy now converts them there. `CLIPPY_COLOR_COMPAT=off` turns this off, and `on` forces it for other terminals.
 - **Installed `clippy` always runs the installed code**, even from inside a checkout.
