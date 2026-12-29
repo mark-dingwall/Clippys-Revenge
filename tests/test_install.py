@@ -143,6 +143,21 @@ def test_homebrew_line_is_not_added_without_a_yes(mac, answer):
     assert not (mac.home / ".local").exists()
 
 
+def test_old_python_message_does_not_assume_homebrew(mac):
+    installer = mac.source / "install.sh"
+    # As on a Mac without Homebrew, wherever this test runs.
+    installer.write_text(installer.read_text()
+                         .replace("/opt/homebrew/bin/brew", "/nonexistent/brew")
+                         .replace("/usr/local/bin/brew", "/nonexistent/brew"))
+    (mac.brew / "brew").unlink()
+    code, output = mac.run("install.sh", "--from-local")
+    assert code == 1
+    assert "found 3.9" in output
+    assert "https://www.python.org/downloads/" in output
+    assert "https://brew.sh" in output
+    assert not (mac.home / ".local").exists()
+
+
 def test_existing_homebrew_line_is_not_repeated(mac):
     rc_file = mac.home / ".zprofile"
     rc_file.write_text(mac.line + "\n")
