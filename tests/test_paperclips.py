@@ -710,9 +710,8 @@ def test_fading_covers_all_positions_with_opaque_bg():
     """During FADING, every screen position must have opaque bg coverage.
 
     The space background layer emits opaque black cells at ALL positions first,
-    then content cells (stars, clips) overlay on top with bg=None.  Unified's
-    _overlay processes cells in order, so content cells inherit the opaque bg
-    from the space layer.  We verify this by simulating _overlay semantics.
+    then content cells (stars, clips) overlay on top with bg=None.  Unified
+    layers cells in order, so a cell without a background takes the one beneath it.
     """
     effect = PaperclipsEffect(seed=42, idle_secs=0)
     w, h = 20, 8
@@ -725,7 +724,7 @@ def test_fading_covers_all_positions_with_opaque_bg():
         if isinstance(out, OutputCells):
             cells.extend(out.cells)
 
-    # Simulate _overlay: process cells in order, inheriting bg when bg=None
+    # Layer as Unified does: process cells in order, inheriting bg when bg=None
     resolved: dict[tuple[int, int], Cell] = {}
     for cell in cells:
         pos = tuple(cell.coordinates)
