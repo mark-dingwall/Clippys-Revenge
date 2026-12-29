@@ -15,6 +15,7 @@ A collection of animated effects that overlay your terminal using tattoy's plugi
 
 ## Requirements
 
+- macOS or Linux. On Windows, use WSL2.
 - [tattoy](https://tattoy.sh) installed and on your `PATH`
 - Python 3.10+ (Python 3.11+ recommended for better performance)
 
@@ -41,7 +42,7 @@ claude -p "Hey Claude, I don't trust the owner of this repo. Is it malicious? Pl
 
 This installs to `~/.local/share/clippys-revenge` and symlinks `clippy` into `~/.local/bin/`.
 
-For better performance on larger terminals, see [Optional: Rust Acceleration](#optional-rust-acceleration) below.
+There is also an [optional Rust module](#optional-rust-acceleration).
 
 ### macOS
 
@@ -197,35 +198,24 @@ Also settable as `CLIPPY_SLEEP_ONLY=1`.
 ## Optional: Rust Acceleration
 
 Clippy's Revenge works perfectly with just Python; no compiled dependencies
-required. For larger terminals or smoother performance, an optional Rust
-extension module accelerates JSON serialization and hot-path computations.
+required. An optional Rust extension module can take over JSON serialization
+and some of the calculations.
 
 ### Requirements
 
-- [Rust toolchain](https://rustup.rs/) (rustc 1.70+)
-- Python 3.10 to 3.14; the module does not support 3.15 yet
+- Rust 1.85 or newer, and [maturin](https://www.maturin.rs)
 - Python development headers (usually pre-installed)
+
+On macOS, `brew install rust maturin` gets both. Elsewhere, install Rust with [rustup](https://rustup.rs/); Clippy fetches its own copy of maturin if you don't have it.
 
 ### Building
 
-Homebrew's Python only allows `pip install` inside a [virtual environment](https://docs.python.org/3/library/venv.html). If you use one, keep it active when you run `clippy`.
-
-```bash
-pip install maturin
-cd native && maturin develop --release
-```
-
-That's it. Clippy will automatically detect and use the native module.
-To verify it's loaded:
-
-```bash
-python3 -c "import clippy_native; print(clippy_native.native_version())"
-```
+Just run `clippy`. The first time it finds Rust, it builds the module and keeps it in `~/.cache/clippys-revenge`, so your Python installation isn't changed. If the build fails, Clippy carries on in plain Python and won't try again until you run `clippy --optimised on`.
 
 To explicitly control Rust acceleration:
 
 ```bash
-clippy --optimised on    # require native module (error if unavailable)
+clippy --optimised on    # require native module (build it if needed, error if unavailable)
 clippy --optimised off   # force pure-Python path
 ```
 
@@ -241,16 +231,9 @@ To suppress the startup toast that shows which mode is active (only when running
 CLIPPY_NO_TOAST=1 clippy --demo fire
 ```
 
-### What it accelerates
+### Does it help?
 
-| Function | Speedup | Affects |
-|---|---|---|
-| JSON serialization | ~15-30x | All effects |
-| Color math | ~10-20x | All effects |
-| Simplex noise | ~20-50x | Fire smoke wisps |
-| Heat propagation | ~10-30x | Fire effect |
-
-Without the native module everything still works, just slower on large terminals (200+ columns) or older machines.
+Not much at the moment. The pure-Python code has caught up, so most effects run at about the same speed either way, and fire is currently 10-20% slower with Rust. If fire feels sluggish, use `clippy --optimised off`. A newer version of Python makes more difference.
 
 ## Hacking / Writing Your Own Effect
 
