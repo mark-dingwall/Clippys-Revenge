@@ -15,18 +15,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from clippy.harness import run
-from clippy.types import Cell, Color, OutputCells, OutputMessage, PTYUpdate, TTYResize
-
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import tint_color as _tint_impl
-    else:
-        raise ImportError("forced")
-except ImportError:
-    def _tint_impl(color: Color, alpha: float) -> Color:  # type: ignore[misc]
-        return (color[0] * alpha, color[1] * alpha, color[2] * alpha, color[3])
+from clippy.types import Cell, Color, OutputCells, OutputMessage, PTYUpdate, TTYResize, screen_text
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -37,6 +26,8 @@ SEEDING_DURATION = 30      # ticks (~1s @30fps)
 FADE_DURATION = 60         # ticks (~2s @30fps)
 FLASH_DURATION = 4         # ticks per consumed-char flash
 EARTH_TRANSITION_DURATION = 60  # ticks (~2s @30fps)
+
+SPACE_BG: Color = (0.0, 0.0, 0.0, 1.0)
 
 # Growth
 GROWTH_RATE_BASE = 1.0     # initial clips per tick
@@ -287,7 +278,8 @@ class PaperclipsEffect:
         self._height = 0
 
         # PTY cell content
-        self._pty_cells: dict[tuple[int, int], str] = {}
+        self._screen: PTYUpdate | None = None  # the latest, until its text is needed
+        self._screen_text: dict[tuple[int, int], str] = {}
 
         # Consumption (sorted by distance from wave origin)
         self._unconsumed_positions: list[tuple[int, int]] = []
@@ -329,11 +321,21 @@ class PaperclipsEffect:
         # Counter zone positions (reserved from clip placement)
         self._counter_positions: set[tuple[int, int]] = set()
         self._counter_text = ""
-        # Cached space background cells for earth phases
-        self._space_bg_cache: list[Cell] | None = None
-        self._space_bg_size: tuple[int, int] = (0, 0)
+        # Cells kept between frames, so that layering can skip them: opaque black space for the
+        # earth scene and the fade, that with stars and earth on it, and the clips
+        self._space: dict[tuple[int, int], Cell] = {}
+        self._space_size: tuple[int, int] = (0, 0)
+        self._scenery: dict[tuple[int, int], Cell] = {}
+        self._clip_grid: dict[tuple[int, int], Cell] = {}
 
     # -- Protocol callbacks ---------------------------------------------------
+
+    @property
+    def _pty_cells(self) -> dict[tuple[int, int], str]:
+        """The terminal's text by position. While the terminal prints, most screens are replaced unread."""
+        if self._screen is not None:
+            self._screen_text, self._screen = screen_text(self._screen), None
+        return self._screen_text
 
     def on_pty_update(self, update: PTYUpdate) -> None:
         w, h = update.size
@@ -344,11 +346,7 @@ class PaperclipsEffect:
         elif (w, h) != (self._width, self._height):
             self._handle_resize(w, h)
         # Always track PTY cell content
-        self._pty_cells = {
-            (c.coordinates[0], c.coordinates[1]): c.character
-            for c in update.cells
-            if c.character != " "
-        }
+        self._screen = update
 
     def on_resize(self, resize: TTYResize) -> None:
         if self._phase in (Phase.IDLE, Phase.DONE):
@@ -364,6 +362,8 @@ class PaperclipsEffect:
             pos: cc for pos, cc in self._clip_cells.items()
             if 0 <= pos[0] < new_w and 0 <= pos[1] < new_h
         }
+        self._clip_grid = {pos: c for pos, c in self._clip_grid.items() if pos in self._clip_cells}
+        self._scenery = {}
         self._consumed = {
             pos for pos in self._consumed
             if 0 <= pos[0] < new_w and 0 <= pos[1] < new_h
@@ -483,6 +483,8 @@ class PaperclipsEffect:
         positions = list(self._pty_cells.keys())
         self._consumed = set()
         self._clip_cells = {}
+        self._clip_grid = {}
+        self._scenery = {}
         self._flash_cells = {}
         self._total_clips = 0
         self._display_count = 0
@@ -504,6 +506,8 @@ class PaperclipsEffect:
         self._unconsumed_positions = []
         self._consumed = set()
         self._clip_cells = {}
+        self._clip_grid = {}
+        self._scenery = {}
         self._flash_cells = {}
         self._total_clips = 0
         self._display_count = 0
@@ -652,7 +656,7 @@ class PaperclipsEffect:
         This keeps the cell fully opaque so tattoy doesn't blend it with
         the live terminal content underneath the overlay.
         """
-        return _tint_impl(color, alpha)
+        return (color[0] * alpha, color[1] * alpha, color[2] * alpha, color[3])
 
     # -- Growth algorithm -----------------------------------------------------
 
@@ -701,6 +705,7 @@ class PaperclipsEffect:
                         born_tick=self._tick_count,
                     )
             self._clip_cells[(x, y)] = _ClipCell(x=x, y=y, ch=ch, color=color)
+            self._clip_grid[(x, y)] = Cell(ch, (x, y), color, SPACE_BG if self._phase == Phase.EARTH_REPLICATING else None)
             self._consumed.add((x, y))
 
         self._total_clips += 1
@@ -751,52 +756,45 @@ class PaperclipsEffect:
     # -- Rendering ------------------------------------------------------------
 
     def _render(self) -> list[OutputMessage]:
-        cells: list[Cell] = []
+        """Draw the scene, back to front, with one cell per position."""
         alpha = self._fade_alpha()
+        in_space = self._phase in (Phase.EARTH_TRANSITION, Phase.EARTH_REPLICATING, Phase.FADING)
+        bg = SPACE_BG if in_space else None
+        grid: dict[tuple[int, int], Cell] = {}
 
-        # Space background — full-screen opaque black so terminal content
-        # doesn't bleed through during earth scenes and fade-out.
-        if self._phase in (Phase.EARTH_TRANSITION, Phase.EARTH_REPLICATING, Phase.FADING):
-            cur_size = (self._width, self._height)
-            if self._space_bg_cache is None or self._space_bg_size != cur_size:
-                space_bg: Color = (0.0, 0.0, 0.0, 1.0)
-                self._space_bg_cache = [
-                    Cell(character=" ", coordinates=(x, y), fg=None, bg=space_bg)
+        if in_space:
+            # Full-screen opaque black, so terminal content doesn't show through
+            if self._space_size != (self._width, self._height):
+                self._space_size = (self._width, self._height)
+                self._space = {
+                    (x, y): Cell(" ", (x, y), None, SPACE_BG)
                     for y in range(self._height) for x in range(self._width)
-                ]
-                self._space_bg_size = cur_size
-            cells.extend(self._space_bg_cache)
+                }
+                self._scenery = {}
 
-        # 0. Stars (earth background)
-        if self._phase in (Phase.EARTH_TRANSITION, Phase.EARTH_REPLICATING, Phase.FADING):
+        if self._phase == Phase.FADING:  # every colour changes every frame; the earth has gone
+            grid = self._space.copy()
             for pos, (ch, color) in self._star_cells.items():
-                if pos not in self._clip_cells and pos not in self._flash_cells:
-                    fg = self._tint(color, alpha)
-                    cells.append(Cell(character=ch, coordinates=pos, fg=fg, bg=None))
+                grid[pos] = Cell(ch, pos, self._tint(color, alpha), bg)
+            for pos, cc in self._clip_cells.items():
+                grid[pos] = Cell(cc.ch, pos, self._tint(cc.color, alpha), bg)
+        else:
+            if in_space:
+                if not self._scenery:
+                    self._scenery = self._space.copy()
+                    for cells in (self._star_cells, self._earth_cells):
+                        for pos, (ch, color) in cells.items():
+                            self._scenery[pos] = Cell(ch, pos, color, bg)
+                grid = self._scenery.copy()
+            grid.update(self._clip_grid)
 
-        # 1. Earth art cells (unconsumed, during earth phases)
-        if self._phase in (Phase.EARTH_TRANSITION, Phase.EARTH_REPLICATING):
-            for pos, (ch, color) in self._earth_cells.items():
-                if pos not in self._clip_cells and pos not in self._flash_cells:
-                    fg = self._tint(color, alpha)
-                    cells.append(Cell(character=ch, coordinates=pos, fg=fg, bg=None))
-
-        # 2. Clip cells (skip positions with active flashes)
-        for pos, cc in self._clip_cells.items():
-            if pos in self._flash_cells:
-                continue
-            fg = self._tint(cc.color, alpha)
-            cells.append(Cell(character=cc.ch, coordinates=pos, fg=fg, bg=None))
-
-        # 3. Flash cells
+        # Characters being consumed
         for pos, fi in self._flash_cells.items():
             stage = self._tick_count - fi.born_tick
             if stage < FLASH_DURATION:
-                flash_color = FLASH_COLORS[stage]
-                fg = self._tint(flash_color, alpha)
-                cells.append(Cell(character=fi.ch, coordinates=pos, fg=fg, bg=None))
+                grid[pos] = Cell(fi.ch, pos, self._tint(FLASH_COLORS[stage], alpha), bg)
 
-        # 4. Counter cells
+        # Counter
         if self._phase in (Phase.REPLICATING, Phase.FILLING,
                            Phase.EARTH_TRANSITION, Phase.EARTH_REPLICATING,
                            Phase.FADING):
@@ -808,11 +806,9 @@ class PaperclipsEffect:
                     x = start_x + i
                     if 0 <= x < self._width:
                         pos = (x, y)
-                        fg = self._tint(COUNTER_FG, alpha)
-                        bg = self._tint(COUNTER_BG, alpha)
-                        cells.append(Cell(character=ch, coordinates=pos, fg=fg, bg=bg))
-    
-        return [OutputCells(cells=cells)]
+                        grid[pos] = Cell(ch, pos, self._tint(COUNTER_FG, alpha), self._tint(COUNTER_BG, alpha))
+
+        return [OutputCells(cells=list(grid.values()), grid=grid)]
 
     # -- Main tick ------------------------------------------------------------
 
@@ -884,6 +880,8 @@ class PaperclipsEffect:
             if not self._eligible_pool and not self._flash_cells:
                 # Clear for earth phase
                 self._clip_cells = {}
+                self._clip_grid = {}
+                self._scenery = {}
                 self._flash_cells = {}
                 self._consumed = set()
                 self._earth_cells = self._parse_earth_art()

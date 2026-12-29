@@ -1,5 +1,6 @@
 """Tests for clippy.effects.fire — FireEffect."""
 import json
+import random
 
 import pytest
 
@@ -809,3 +810,38 @@ def test_coarse_heat_in_bounds():
                 x, y = cell.coordinates
                 assert 0 <= x < 80, f"x={x} out of bounds"
                 assert 0 <= y < 24, f"y={y} out of bounds"
+
+
+# ---------------------------------------------------------------------------
+# Heat loop random numbers
+# ---------------------------------------------------------------------------
+
+class _RecordingRandom(random.Random):
+    """Notes each pair of drift and decay numbers that the heat loop uses."""
+
+    def __init__(self):
+        super().__init__()
+        self.bits, self.pairs = 0, []
+
+    def getrandbits(self, k):
+        self.bits = super().getrandbits(k)
+        return self.bits
+
+    def random(self):
+        value = super().random()
+        self.pairs.append((self.bits - 1, value))
+        return value
+
+
+def test_heat_uses_the_numbers_randint_would_give():
+    """The loop writes out randint(-1, 1) by hand for speed."""
+    fire = FireEffect(seed=1, idle_secs=0)
+    step(fire, [make_pty_json(60, 20)])
+    total = 0
+    for _ in range(120):
+        fire._heat_rng = heat = _RecordingRandom()
+        step(fire, [])
+        plain = random.Random(fire._tick_count)
+        assert heat.pairs == [(plain.randint(-1, 1), plain.random()) for _ in heat.pairs]
+        total += len(heat.pairs)
+    assert total > 1000

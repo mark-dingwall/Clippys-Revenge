@@ -1,6 +1,7 @@
 """Tests for clippy.types — wire format correctness."""
 import json
 import os
+import random
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from clippy.types import (
     Cell,
     CursorShakeDetector,
+    LazyPTYUpdate,
     Pixel,
     PTYUpdate,
     TTYResize,
@@ -15,6 +17,8 @@ from clippy.types import (
     OutputCells,
     OutputPixels,
     from_json,
+    read_message,
+    screen_text,
 )
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
@@ -383,3 +387,101 @@ class TestCursorShakeDetector:
         # 5th reversal
         result = d.update((5, 0))
         assert result is True
+
+
+# --- Characters in output_cells ---
+
+def test_every_character_reads_back():
+    codes = [*range(0x3000), *range(0x3000, 0x110000, 97), 0x1F4CE, 0xFFFF, 0x10000, 0x10FFFF]
+    chars = [chr(code) for code in codes if not 0xD800 <= code < 0xE000]
+    for _ in range(2):  # the second time comes from the cache
+        text = OutputCells([Cell(ch, (1, 2), None, None) for ch in chars]).to_json()
+        assert text.isascii()
+        assert [cell["character"] for cell in json.loads(text)["output_cells"]] == chars
+
+
+@pytest.mark.parametrize("text", ["", "ab"])
+def test_a_cell_needs_exactly_one_character(text):
+    with pytest.raises(TypeError):
+        OutputCells([Cell(text, (0, 0), None, None)]).to_json()
+
+
+# --- Reading screens without decoding them ---
+
+ODD_CHARACTERS = ['"', "\\", "/", " ", "\n", "\x01", "é", "日", "\U0001f4ce", "{", "}", "[", "]", ":", ",", "u"]
+
+
+def _screen(cells, **how):
+    return json.dumps({"pty_update": {"size": [40, 12], "cells": cells, "cursor": [1, 2]}}, **how)
+
+
+def _cell(character, x=3, y=4):
+    return {"character": character, "coordinates": [x, y], "fg": None, "bg": [0.5, 0, 1, 1.0]}
+
+
+def _decoded_text(raw):
+    return {c.coordinates: c.character for c in from_json(raw).cells if c.character != " "}
+
+
+@pytest.mark.parametrize("how", [{}, {"ensure_ascii": False}, {"separators": (",", ":"), "ensure_ascii": False}, {"indent": 1}])
+@pytest.mark.parametrize("order", [("character", "coordinates", "bg", "fg"), ("coordinates", "character", "fg", "bg")])
+def test_screen_text_is_what_decoding_gives(how, order):
+    rng = random.Random(4)
+    cells = [_cell(rng.choice(ODD_CHARACTERS), rng.randrange(40), rng.randrange(12)) for _ in range(400)]
+    raw = _screen([{key: cell[key] for key in order} for cell in cells], **how)
+    update = read_message(raw)
+    assert isinstance(update, LazyPTYUpdate)
+    assert (update.size, update.cursor) == ((40, 12), (1, 2))
+    assert screen_text(update) == _decoded_text(raw)
+    assert update.cells == from_json(raw).cells
+    assert screen_text(update) == _decoded_text(raw)  # now that it is decoded
+
+
+def test_a_space_written_as_an_escape_is_still_a_space():
+    raw = _screen([_cell("~")]).replace("~", "\\u0020")
+    assert screen_text(read_message(raw)) == {}
+
+
+@pytest.mark.parametrize("raw", [
+    "", "nonsense", "null", '{"pty_update": null}', _screen([])[:-5],
+    '{"pty_update": {"size": [9], "cells": []}}',
+    '{"pty_update": {"cells": [], "cursor": [0, 0], "size": [80, 24]}}',
+    '{"tty_resize": {"width": 120, "height": 40}}',
+])
+def test_anything_unusual_is_read_as_before(raw):
+    assert read_message(raw) == from_json(raw)
+
+
+HUGE = "9" * 5000  # int() refuses this many digits
+
+
+@pytest.mark.parametrize("part", ["[40, ", "[1, 2]"])
+def test_a_huge_size_or_cursor_is_ignored(part):
+    raw = _screen([_cell("a")]).replace(part, f"[{HUGE}, " + ("" if part == "[40, " else "2]"))
+    assert HUGE in raw
+    assert read_message(raw) is None
+
+
+@pytest.mark.parametrize("bad", [
+    _screen([_cell("a")]).replace("[3, 4]", f"[{HUGE}, 4]"),
+    _screen([_cell("a"), _cell("~")]).replace("~", "\\q"),
+])
+def test_a_screen_with_a_bad_cell_is_blank(bad):
+    update = read_message(bad)
+    assert screen_text(update) == {}
+    assert update.cells == []
+
+
+@pytest.mark.parametrize("name", ["invaders", "paperclips"])
+def test_a_bad_screen_does_not_stop_an_effect(name):
+    import importlib
+
+    from clippy.harness import step
+    from clippy.unified import UnifiedEffect
+
+    module = importlib.import_module(f"clippy.effects.{name}")
+    unified = UnifiedEffect([getattr(module, f"{name.capitalize()}Effect")], seed=5, idle_secs=0)
+    good = _screen([_cell("a", x, y) for y in range(12) for x in range(40)])
+    step(unified, [good])
+    for tick in range(300):  # step() lets errors through
+        step(unified, [good.replace('"a"', '"\\q"', 1)] if tick == 20 else [])

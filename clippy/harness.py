@@ -21,7 +21,7 @@ from clippy.types import (
     OutputPixels,
     PTYUpdate,
     TTYResize,
-    from_json,
+    read_message,
 )
 
 
@@ -37,7 +37,7 @@ class Effect(Protocol):
 def step(effect: Effect, messages: list[str]) -> list[str]:
     """Single-tick testing seam: parse messages, dispatch, tick, return JSON."""
     for raw in messages:
-        msg = from_json(raw)
+        msg = read_message(raw)
         if msg is None:
             continue
         if isinstance(msg, PTYUpdate):
@@ -155,7 +155,7 @@ def run(
                 raw = msg_queue.get_nowait()
             except queue.Empty:
                 break
-            msg = from_json(raw)
+            msg = read_message(raw)
             if msg is None:
                 logger.debug("Skipping malformed message: %s", raw[:100])
                 continue
