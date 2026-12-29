@@ -190,6 +190,21 @@ def _import_native(folder: Path | None = None) -> bool:
         return False
 
 
+def _forget_inherited_native() -> None:
+    """Drop Clippy's own module folders from the import path.
+
+    A shell inside tattoy inherits PYTHONPATH from the clippy that started it,
+    which may have been an older version with different Rust code.
+    """
+    def keep(entry: str) -> bool:
+        return Path(entry).parent != _native_cache()
+
+    sys.path[:] = filter(keep, sys.path)
+    if "PYTHONPATH" in os.environ:
+        entries = os.environ["PYTHONPATH"].split(os.pathsep)
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(keep, entries))
+
+
 def _find_maturin() -> str | None:
     """Find the maturin binary on PATH or in common locations."""
     result = shutil.which("maturin")
@@ -242,6 +257,7 @@ def _try_build_native(retry: bool = False) -> bool:
     is remembered, so it isn't repeated at every launch unless *retry* is set.
     The pure-Python fallback is always available.
     """
+    _forget_inherited_native()
     if _import_native():
         return True
     try:
