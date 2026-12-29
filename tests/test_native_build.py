@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +19,7 @@ from clippy.launcher import main
 ROOT = Path(__file__).resolve().parent.parent
 
 FAKE_MATURIN = """#!{python}
-import os, sys, zipfile
+import os, sys, time, zipfile
 with open({log!r}, "a") as log:
     log.write("build\\n")
 mode = open({mode!r}).read()
@@ -28,6 +29,9 @@ with open(os.path.join(target, "progress"), "a") as progress:
     progress.write("some\\n")
 with open(os.path.join(target, "progress")) as progress:
     print("progress so far:", len(progress.readlines()))
+if mode == "slow":
+    time.sleep(1)
+    os.stat(os.path.join(target, "progress"))  # still there?
 if mode == "fail":
     sys.exit("no luck")
 out = sys.argv[sys.argv.index("--out") + 1]
@@ -37,6 +41,18 @@ with zipfile.ZipFile(os.path.join(out, "clippy_native-1.0.0-any.whl"), "w") as w
 
 MODULE = "".join(f"def {name}(*args): pass\n" for name in (
     "serialize_cells", "serialize_pixels", "tint_color", "fade_color", "noise3", "compute_heat"))
+
+# Like the real one, it skips whatever an earlier install left in the target.
+FAKE_PIP = """
+import os, shutil, sys
+target = sys.argv[sys.argv.index("--target") + 1]
+if not os.path.exists(os.path.join(target, "maturin")):
+    os.makedirs(os.path.join(target, "maturin"))
+    if open({mode!r}).read() == "interrupted":
+        sys.exit("interrupted")
+    os.makedirs(os.path.join(target, "bin"))
+    shutil.copy({maturin!r}, os.path.join(target, "bin", "maturin"))
+"""
 
 # A stand-in for site-packages, which comes last on the path.
 SITE = """
@@ -68,7 +84,7 @@ sys.exit(clippy.launcher.main(sys.argv[1:]))
 class Machine:
     def __init__(self, tmp_path: Path):
         self.home, self.bin = tmp_path / "home", tmp_path / "bin"
-        self.site, self.cwd = tmp_path / "site", tmp_path / "cwd"
+        self.site, self.cwd, self.pip = tmp_path / "site", tmp_path / "cwd", tmp_path / "pip"
         self.home.mkdir()
         self.cwd.mkdir()
         self.bin.mkdir()
@@ -90,6 +106,13 @@ class Machine:
     def builds(self) -> int:
         return len(self.log.read_text().splitlines())
 
+    @property
+    def leftovers(self) -> list[str]:
+        """Anything in the cache besides the finished module and the lock file."""
+        folder = self.home / ".cache/clippys-revenge/native"
+        return [p.name for p in folder.iterdir()
+                if p.name != "lock" and not (p / "clippy_native").is_dir()]
+
     def install(self, module: str) -> None:
         """Put a clippy_native in site-packages."""
         (self.site / "clippy_native").mkdir(parents=True)
@@ -98,8 +121,16 @@ class Machine:
     def load(self, *args: str) -> tuple[str, str]:
         return self.run(LOAD, *args)
 
+    def use_fake_pip(self) -> None:
+        """Take maturin off the PATH, leaving a pip that can fetch it."""
+        maturin = self.home.parent / "maturin"
+        (self.bin / "maturin").rename(maturin)
+        self.pip.mkdir()
+        (self.pip / "pip.py").write_text(FAKE_PIP.format(mode=str(self.mode), maturin=str(maturin)))
+
     def run(self, code: str, *args: str) -> tuple[str, str]:
-        env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin), PYTHONPATH=str(ROOT),
+        env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin),
+                   PYTHONPATH=os.pathsep.join([str(ROOT), str(self.pip)]),
                    FAKE_SITE=str(self.site), PIP_NO_INDEX="1")  # no downloads
         result = subprocess.run([sys.executable, "-S", "-c", code, *args], cwd=self.cwd, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
@@ -157,8 +188,7 @@ def test_does_nothing_without_rust(machine):
 
 def test_leaves_nothing_behind_but_the_module(machine):
     machine.load()
-    folder = machine.home / ".cache/clippys-revenge/native"
-    assert [p.name.startswith(".build-") for p in folder.iterdir()] == [False]
+    assert machine.leftovers == []
 
 
 def test_retry_continues_an_unfinished_build(machine):
@@ -170,8 +200,7 @@ def test_retry_continues_an_unfinished_build(machine):
 
     machine.set_mode("work")
     assert machine.load("retry")[0] == "True True"
-    folder = machine.home / ".cache/clippys-revenge/native"
-    assert len(list(folder.iterdir())) == 1
+    assert machine.leftovers == []
 
 
 def test_broken_installed_module_does_not_block_a_good_build(machine):
@@ -187,6 +216,32 @@ def test_never_runs_code_from_the_current_folder(machine):
     log = machine.home / ".cache/clippys-revenge/logs/native-build.log"
     assert "'pip', 'install'" in log.read_text()  # it did try, and failed offline
     assert [p.name for p in machine.cwd.iterdir()] == ["pip.py"]
+
+
+def test_fetches_maturin_when_pip_defaults_to_user_installs(machine, monkeypatch):
+    monkeypatch.setenv("PIP_USER", "1")
+    (machine.bin / "maturin").unlink()
+    machine.load()
+    log = (machine.home / ".cache/clippys-revenge/logs/native-build.log").read_text()
+    assert "Can not combine" not in log
+    assert "No matching distribution" in log  # as far as it can get offline
+
+
+def test_interrupted_maturin_download_does_not_break_the_retry(machine):
+    machine.use_fake_pip()
+    machine.set_mode("interrupted")
+    assert machine.load()[0].startswith("False")
+
+    machine.set_mode("work")
+    assert machine.load("retry")[0] == "True True"
+
+
+def test_launches_at_the_same_time_share_one_build(machine):
+    machine.set_mode("slow")
+    with ThreadPoolExecutor() as pool:
+        launches = [pool.submit(machine.load) for _ in range(3)]
+    assert [launch.result()[0] for launch in launches] == ["True True"] * 3
+    assert machine.builds == 1
 
 
 def test_demo_uses_the_built_module(machine):
