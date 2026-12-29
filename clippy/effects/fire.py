@@ -171,19 +171,6 @@ def heat_to_char(heat: float) -> str:
     return " "
 
 
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-# Whether the Rust module is installed. No effect uses it: its fire looked different and ran slower
-# than the Python one. tests/test_native_build.py reads this.
-try:
-    if _CLIPPY_FORCE_PYTHON:
-        raise ImportError("forced")
-    import clippy_native  # noqa: F401
-    _HAS_NATIVE_HEAT = True
-except ImportError:
-    _HAS_NATIVE_HEAT = False
-
-
 def _dim_color(c: Color, factor: float) -> Color:
     """Dim a color by a factor, preserving alpha."""
     return (c[0] * factor, c[1] * factor, c[2] * factor, c[3])
