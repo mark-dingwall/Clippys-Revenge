@@ -134,9 +134,12 @@ from clippy.color_compat import run
 before = termios.tcgetattr(0)
 code = run(sys.argv[1:])
 if termios.tcgetattr(0) == before:
-    os.write(1, {RESTORED!r})
+    sys.stdout.write({RESTORED.decode()!r})
 sys.exit(code)
 """
+
+# Makes every write in `run()` partial, as a nearly full terminal does.
+SHORT_WRITES = "import os\nwrite = os.write\nos.write = lambda fd, data: write(fd, data[:7])\n"
 
 RAW_CHILD = "import os, sys, tty\ntty.setraw(0)\nos.write(1, b'READY')\n"
 
@@ -144,7 +147,8 @@ RAW_CHILD = "import os, sys, tty\ntty.setraw(0)\nos.write(1, b'READY')\n"
 class Session:
     """`run()` in its own process, attached to a terminal this test controls."""
 
-    def __init__(self, child: str, *args: str, rows: int = 24, cols: int = 80, nonblocking: bool = False):
+    def __init__(self, child: str, *args: str, rows: int = 24, cols: int = 80,
+                 nonblocking: bool = False, setup: str = ""):
         self.master, self.slave = os.openpty()
         self.resize(rows, cols)
         os.set_blocking(self.master, False)
@@ -153,7 +157,7 @@ class Session:
         self.output = b""
         self.closed = False
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", RUNNER, sys.executable, "-c", child, *args],
+            [sys.executable, "-c", setup + RUNNER, sys.executable, "-c", child, *args],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             start_new_session=True, env=dict(os.environ, PYTHONPATH=str(ROOT)),
         )
@@ -274,6 +278,35 @@ def test_run_loses_nothing_from_a_large_paste(session):
     s.send(paste)
     assert s.wait_exit() == 0
     assert hashlib.sha256(paste).hexdigest().encode() in s.output
+
+
+def test_run_accepts_a_paste_while_the_child_is_printing(session, tmp_path):
+    """Waiting for either side to finish first would leave both stuck."""
+    pasted = tmp_path / "pasted"
+    s = session(RAW_CHILD + (
+        "while not os.path.exists(sys.argv[1]): os.write(1, b'x' * 1000)\n"
+        "got = 0\n"
+        "while got < 20_000: got += len(os.read(0, 65536))\n"
+        "os.write(1, b'got %d' % got)\n"
+    ), str(pasted))
+    s.wait_for(b"READY")
+    s.send(b"k" * 20_000)
+    pasted.touch()
+    assert s.wait_exit() == 0
+    assert s.output.endswith(b"xgot 20000" + RESTORED)
+
+
+def test_run_finishes_partial_writes(session):
+    s = session(RAW_CHILD + (
+        "data = b''\n"
+        "while not data.endswith(b'!'): data += os.read(0, 100)\n"
+        "os.write(1, data)\n"
+    ), setup=SHORT_WRITES)
+    s.wait_for(b"READY")
+    message = b"0123456789" * 20 + b"!"
+    s.send(message)
+    assert s.wait_exit() == 0
+    assert s.output == b"READY" + message + RESTORED
 
 
 def test_run_delivers_keys_while_the_screen_is_stalled(session, tmp_path):

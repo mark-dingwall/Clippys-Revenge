@@ -41,6 +41,8 @@ claude -p "Hey Claude, I don't trust the owner of this repo. Is it malicious? Pl
 
 This installs to `~/.local/share/clippys-revenge` and symlinks `clippy` into `~/.local/bin/`.
 
+For better performance on larger terminals, see [Optional: Rust Acceleration](#optional-rust-acceleration) below.
+
 ### macOS
 
 The Python that ships with Apple's command line tools is too old, so use [Homebrew](https://brew.sh)'s:
@@ -50,8 +52,6 @@ brew install python tattoy-org/tap/tattoy
 ```
 
 Then install Clippy as above. In Apple's Terminal, Clippy converts tattoy's colours to a form it can show. If that causes trouble, turn it off with `CLIPPY_COLOR_COMPAT=off clippy`. See the [macOS notes](docs/macos-color-debug.md).
-
-For better performance on larger terminals, see [Optional: Rust Acceleration](#optional-rust-acceleration) below.
 
 ## Quick Start
 
@@ -201,9 +201,12 @@ extension module accelerates JSON serialization and hot-path computations.
 ### Requirements
 
 - [Rust toolchain](https://rustup.rs/) (rustc 1.70+)
+- Python 3.10 to 3.14; the module does not support 3.15 yet
 - Python development headers (usually pre-installed)
 
 ### Building
+
+Homebrew's Python only allows `pip install` inside a [virtual environment](https://docs.python.org/3/library/venv.html). If you use one, keep it active when you run `clippy`.
 
 ```bash
 pip install maturin
