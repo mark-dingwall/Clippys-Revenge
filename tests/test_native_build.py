@@ -85,6 +85,7 @@ class Machine:
     def __init__(self, tmp_path: Path):
         self.home, self.bin = tmp_path / "home", tmp_path / "bin"
         self.site, self.cwd, self.pip = tmp_path / "site", tmp_path / "cwd", tmp_path / "pip"
+        self.pythonpath = [ROOT, self.pip]
         self.home.mkdir()
         self.cwd.mkdir()
         self.bin.mkdir()
@@ -130,7 +131,7 @@ class Machine:
 
     def run(self, code: str, *args: str) -> tuple[str, str]:
         env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin),
-                   PYTHONPATH=os.pathsep.join([str(ROOT), str(self.pip)]),
+                   PYTHONPATH=os.pathsep.join(map(str, self.pythonpath)),
                    FAKE_SITE=str(self.site), PIP_NO_INDEX="1")  # no downloads
         result = subprocess.run([sys.executable, "-S", "-c", code, *args], cwd=self.cwd, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
@@ -241,6 +242,23 @@ def test_launches_at_the_same_time_share_one_build(machine):
     with ThreadPoolExecutor() as pool:
         launches = [pool.submit(machine.load) for _ in range(3)]
     assert [launch.result()[0] for launch in launches] == ["True True"] * 3
+    assert machine.builds == 1
+
+
+def test_module_inherited_from_an_older_clippy_is_not_used(machine):
+    """A shell inside tattoy inherits PYTHONPATH from the clippy that started it."""
+    old = machine.home / ".cache/clippys-revenge/native/old"
+    (old / "clippy_native").mkdir(parents=True)
+    (old / "clippy_native" / "__init__.py").write_text(MODULE)
+    machine.pythonpath = [old, *machine.pythonpath]
+    where = "import clippy_native; print(clippy_native.__file__)"
+    out, _ = machine.run(
+        "import subprocess, sys; from clippy.launcher import _try_build_native; _try_build_native()\n"
+        f"{where}; sys.stdout.flush()\n"
+        f"subprocess.run([sys.executable, '-S', '-c', {where!r}])")
+    launcher, plugin = out.splitlines()
+    assert launcher == plugin
+    assert not launcher.startswith(str(old))
     assert machine.builds == 1
 
 
