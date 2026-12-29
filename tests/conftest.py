@@ -21,7 +21,7 @@ def _neutral_terminal(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_native_build(monkeypatch):
     """Stop launcher tests building and installing the Rust module for real."""
-    monkeypatch.setattr("clippy.launcher._try_build_native", lambda: False)
+    monkeypatch.setattr("clippy.launcher._try_build_native", lambda retry=False: False)
 
 
 @pytest.fixture
