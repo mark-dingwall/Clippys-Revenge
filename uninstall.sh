@@ -63,24 +63,27 @@ fi
 
 # -- Offer to undo the Homebrew PATH line -----------------------------------
 
-# Only the exact comment and line that install.sh writes, never the user's own.
+# Only the exact comment and line that install.sh writes, one after the other,
+# never the user's own line.
 HOMEBREW_COMMENT="# Added by Clippy's Revenge installer: put Homebrew first"
 
+# Print the file without them. Fails if they aren't there.
 without_homebrew_line() {
     awk -v comment="$HOMEBREW_COMMENT" '
         { line[NR] = $0 }
         END {
             for (i = 1; i < NR; i++)
                 if (line[i] == comment && line[i+1] ~ /^eval "\$\(.*\/brew shellenv\)"$/) {
-                    skip[i] = skip[i+1] = 1
+                    found = skip[i] = skip[i+1] = 1
                     if (line[i-1] == "") skip[i-1] = 1
                 }
             for (i = 1; i <= NR; i++) if (!(i in skip)) print line[i]
+            exit !found
         }' "$1"
 }
 
 for rc_file in "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
-    grep -Fqxs "$HOMEBREW_COMMENT" "$rc_file" || continue
+    [ -f "$rc_file" ] && without_homebrew_line "$rc_file" >/dev/null || continue
     echo ""
     warn "The installer added a line to $rc_file that puts Homebrew first on your PATH."
     warn "Clippy needed it to find a newer Python than Apple's."
