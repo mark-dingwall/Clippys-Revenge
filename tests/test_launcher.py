@@ -485,7 +485,7 @@ class TestMain:
         with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
              mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
              mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
-             mock.patch.dict("sys.modules", {"clippy_native": mock.MagicMock()}), \
+             mock.patch("clippy.launcher._try_build_native", return_value=True), \
              mock.patch("time.sleep"), \
              mock.patch("os.execvp"):
             result = main(["--effects", "fire", "--optimised", "on"])
@@ -494,7 +494,7 @@ class TestMain:
 
     def test_optimised_on_missing(self, capsys):
         """--optimised on with native unavailable exits 1 with instructions."""
-        with mock.patch.dict("sys.modules", {"clippy_native": None}):
+        with mock.patch("clippy.launcher._try_build_native", return_value=False):
             result = main(["--effects", "fire", "--optimised", "on"])
 
         assert result == 1
