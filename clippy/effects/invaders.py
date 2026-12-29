@@ -13,18 +13,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from clippy.harness import run
-from clippy.types import Cell, Color, OutputCells, OutputMessage, PTYUpdate, TTYResize
-
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import tint_color as _tint_impl
-    else:
-        raise ImportError("forced")
-except ImportError:
-    def _tint_impl(color: Color, alpha: float) -> Color:  # type: ignore[misc]
-        return (color[0] * alpha, color[1] * alpha, color[2] * alpha, color[3])
+from clippy.types import Cell, Color, OutputCells, OutputMessage, PTYUpdate, TTYResize, screen_text
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -252,7 +241,8 @@ class InvadersEffect:
         self._bombard_rubble: dict[tuple[int, int], str] = {}
 
         # PTY cell content (for mid-screen bomb detonation)
-        self._pty_cells: dict[tuple[int, int], str] = {}
+        self._screen: PTYUpdate | None = None  # the latest, until its text is needed
+        self._screen_text: dict[tuple[int, int], str] = {}
 
         # Flung text debris
         self._flung: list[_Flung] = []
@@ -268,6 +258,7 @@ class InvadersEffect:
         self._active_start_tick = 0
         # Cached opaque black top zone cells (built once when top_alpha reaches 1.0)
         self._top_zone_cache: list[Cell] | None = None
+        self._rubble_cells: dict[tuple[int, int], Cell] = {}  # last frame's, reused while they look the same
 
     # -- Zone geometry --------------------------------------------------------
 
@@ -299,6 +290,13 @@ class InvadersEffect:
 
     # -- Protocol callbacks ---------------------------------------------------
 
+    @property
+    def _pty_cells(self) -> dict[tuple[int, int], str]:
+        """The terminal's text by position. While the terminal prints, most screens are replaced unread."""
+        if self._screen is not None:
+            self._screen_text, self._screen = screen_text(self._screen), None
+        return self._screen_text
+
     def on_pty_update(self, update: PTYUpdate) -> None:
         w, h = update.size
         if self._phase == Phase.IDLE:
@@ -309,11 +307,7 @@ class InvadersEffect:
         elif (w, h) != (self._width, self._height):
             self._handle_resize(w, h)
         # Always track PTY cell content for mid-screen bomb detonation
-        self._pty_cells = {
-            (c.coordinates[0], c.coordinates[1]): c.character
-            for c in update.cells
-            if c.character != " "
-        }
+        self._screen = update
 
     def on_resize(self, resize: TTYResize) -> None:
         if self._phase in (Phase.IDLE, Phase.DONE):
@@ -397,7 +391,7 @@ class InvadersEffect:
         self._rubble = {}
         self._rubble_count = 0
         self._bombard_rubble = {}
-        self._pty_cells = {}
+        self._screen, self._screen_text = None, {}
         self._flung = []
         self._defender_shots = []
         self._alien_kills = []
@@ -449,7 +443,7 @@ class InvadersEffect:
         This keeps the cell fully opaque so tattoy doesn't blend it with
         the live terminal content underneath the overlay.
         """
-        return _tint_impl(color, alpha)
+        return (color[0] * alpha, color[1] * alpha, color[2] * alpha, color[3])
 
     # -- Bombardment simulation -----------------------------------------------
 
@@ -638,13 +632,21 @@ class InvadersEffect:
 
     # -- Rendering ------------------------------------------------------------
 
-    def _render_bombardment(self) -> list[OutputMessage]:
-        cells: list[Cell] = []
+    def _draw_rubble(self, rubble: dict[tuple[int, int], str], fg: Color, bg: Color | None) -> list[Cell]:
+        """Rubble as cells, reusing last frame's wherever they look the same."""
+        kept = self._rubble_cells
+        cells = []
+        for pos, ch in rubble.items():
+            cell = kept.get(pos)
+            if cell is None or cell.character != ch or cell.fg != fg or cell.bg != bg:
+                kept[pos] = cell = Cell(character=ch, coordinates=pos, fg=fg, bg=bg)
+            cells.append(cell)
+        return cells
 
+    def _render_bombardment(self) -> list[OutputMessage]:
         # Bombardment rubble — overlay on live terminal (terminal text
         # is visible between rubble, giving the effect of being bombed)
-        for (rx, ry), ch in self._bombard_rubble.items():
-            cells.append(Cell(character=ch, coordinates=(rx, ry), fg=RUBBLE_COLOR, bg=None))
+        cells = self._draw_rubble(self._bombard_rubble, RUBBLE_COLOR, None)
 
         # Bombardment bombs
         for bomb in self._bombard_bombs:
@@ -681,7 +683,8 @@ class InvadersEffect:
                 cells.append(Cell(character=f.ch, coordinates=(f.x, f.y), fg=FLUNG_COLOR, bg=None))
         self._flung = live_flung
 
-        return [OutputCells(cells=cells)]
+        # Nothing here has a background, so the last cell at a position hides the others
+        return [OutputCells(cells=cells, grid={cell.coordinates: cell for cell in cells})]
 
     def _render_active(self) -> list[OutputMessage]:
         cells: list[Cell] = []
@@ -727,6 +730,8 @@ class InvadersEffect:
         elif self._top_zone_cache is not None:
             # Reuse cached opaque black top zone
             cells.extend(self._top_zone_cache)
+        grid = {cell.coordinates: cell for cell in cells}
+        background = len(cells)
 
         # 2. Aliens
         for alien in self._aliens:
@@ -765,8 +770,7 @@ class InvadersEffect:
 
         # 5. Rubble (static — always emitted at same positions)
         rubble_fg = self._tint(RUBBLE_COLOR, alpha)
-        for (rx, ry), ch in self._rubble.items():
-            cells.append(Cell(character=ch, coordinates=(rx, ry), fg=rubble_fg, bg=opaque_black))
+        cells += self._draw_rubble(self._rubble, rubble_fg, opaque_black)
 
         # 6. Flung text debris
         live_flung: list[_Flung] = []
@@ -806,7 +810,13 @@ class InvadersEffect:
                             add(Cell(character="*", coordinates=(cx, cy), fg=kill_fg, bg=None))
         self._alien_kills = live_kills
 
-        return [OutputCells(cells=cells)]
+        # One cell per position: a see-through cell takes the background of the one it covers
+        for cell in cells[background:]:
+            pos = cell.coordinates
+            if cell.bg is None and pos in grid and grid[pos].bg is not None:
+                cell = Cell(cell.character, pos, cell.fg, grid[pos].bg)
+            grid[pos] = cell
+        return [OutputCells(cells=cells, grid=grid)]
 
     # -- Main tick ------------------------------------------------------------
 

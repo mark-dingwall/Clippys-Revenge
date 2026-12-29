@@ -11,17 +11,6 @@ from enum import IntEnum
 from clippy.harness import run
 from clippy.types import Cell, Color, OutputCells, OutputMessage, PTYUpdate, TTYResize
 
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import fade_color as _fade_color_impl
-    else:
-        raise ImportError("forced")
-except ImportError:
-    def _fade_color_impl(c: Color, alpha: float) -> Color:  # type: ignore[misc]
-        return (c[0], c[1], c[2], c[3] * alpha)
-
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -277,6 +266,8 @@ class _Tree:
     canopy_noise: list[float] = field(default_factory=list)
     canopy_cx: int = 0
     canopy_cache: list[tuple[int, int, str]] | None = None  # cached (x, y, char) for full canopy
+    drawn: dict[tuple[int, int], Cell] = field(default_factory=dict)  # its cells, and the size they are for
+    drawn_for: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -289,6 +280,8 @@ class _Bush:
     h_current: int
     grow_delay: int
     color: Color
+    drawn: dict[tuple[int, int], Cell] = field(default_factory=dict)  # as in _Tree
+    drawn_for: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -496,6 +489,9 @@ class GroveEffect:
         # Invalidate caches on resize
         for tree in self._trees:
             tree.canopy_cache = None
+            tree.drawn_for = None
+        for bush in self._bushes:
+            bush.drawn_for = None
         self._static_cells = None
         # Clamp all flora
         for g in self._grass:
@@ -1196,7 +1192,7 @@ class GroveEffect:
         return 1.0
 
     def _fade_color(self, c: Color, alpha: float) -> Color:
-        return _fade_color_impl(c, alpha)
+        return (c[0], c[1], c[2], c[3] * alpha)
 
     def _render_static_vegetation(self, buf: dict[tuple[int, int], Cell],
                                    w: int, h: int, fade_alpha: float) -> None:
@@ -1326,7 +1322,16 @@ class GroveEffect:
         # Trees, bushes, attached flowers — skip if using static cache
         _use_static = self._phase == Phase.PERCHING and self._static_cells is not None
         if not _use_static:
+            # A tree or bush changes only when it grows, so its cells are kept until then.
+            # While drawing one, `buf` is its own dict rather than the whole scene.
+            scene = buf
             for tree in self._trees:
+                size = (tree.trunk_current, tree.canopy_r_current)
+                if tree.drawn_for == size and fade_alpha >= 1.0:
+                    scene.update(tree.drawn)
+                    continue
+                buf = tree.drawn = {}
+                tree.drawn_for = size if fade_alpha >= 1.0 else None
                 # Trunk (multi-width with bark texture, curvy offsets)
                 half_w = tree.trunk_width // 2
                 for i in range(tree.trunk_current):
@@ -1380,6 +1385,7 @@ class GroveEffect:
                                         add_cell(cx, cy, CANOPY_CHARS[ch_idx], tree.canopy_color)
                         if tree.canopy_r_current == tree.canopy_r_target:
                             tree.canopy_cache = canopy_cells
+                scene.update(buf)
 
             # Bushes
             for bush in self._bushes:
@@ -1387,6 +1393,12 @@ class GroveEffect:
                     continue
                 wh = bush.w_current
                 hh = bush.h_current
+                size = (wh, hh)
+                if bush.drawn_for == size and fade_alpha >= 1.0:
+                    scene.update(bush.drawn)
+                    continue
+                buf = bush.drawn = {}
+                bush.drawn_for = size if fade_alpha >= 1.0 else None
                 for dy in range(hh):
                     for dx in range(-wh, wh + 1):
                         bx = bush.cx + dx
@@ -1398,6 +1410,8 @@ class GroveEffect:
                         if norm_x + norm_y <= 1.2:
                             ch_idx = (bx + by * 7) % len(BUSH_CHARS)
                             add_cell(bx, by, BUSH_CHARS[ch_idx], bush.color)
+                scene.update(buf)
+            buf = scene
 
         # Falling leaves
         for lf in self._leaves:
@@ -1480,7 +1494,7 @@ class GroveEffect:
         all_cells = list(buf.values())
         if not all_cells:
             return []
-        return [OutputCells(cells=all_cells)]
+        return [OutputCells(cells=all_cells, grid=buf)]
 
     # -- Phase transitions ---------------------------------------------------
 

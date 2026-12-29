@@ -1,11 +1,15 @@
 """Unified effect — single state machine wrapping an inner effect + mascot overlay."""
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import os
 import random
+from collections.abc import Iterable
 from enum import IntEnum
+from itertools import chain, compress
+from operator import is_, is_not
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +26,15 @@ from clippy.mascot_render import (
 )
 from clippy.types import (
     Cell,
+    Color,
     CursorShakeDetector,
     OutputCells,
     OutputMessage,
     PTYUpdate,
     TTYResize,
+    _color_cache,
+    cell_json,
+    cells_json,
 )
 
 FPS = 30
@@ -96,13 +104,16 @@ class UnifiedEffect:
         self._bg_buffer: dict[tuple[int, int], Cell] = {}
         # Positions the effect has ever touched (destroyed — stay blank)
         self._touched: set[tuple[int, int]] = set()
-        # Mascot render cache: (cache_key) → list[Cell]
+        # Mascot render cache: (cache_key) → output, ready to send
         self._mascot_cache_key: tuple | None = None
-        self._mascot_cache: list[Cell] = []
-        # Persistent frame for delta updates during ACTIVE
+        self._mascot_cache: list[OutputMessage] = []
+        # What was sent last frame during ACTIVE: each cell, and its JSON
         self._frame: dict[tuple[int, int], Cell] = {}
-        self._prev_effect_pos: set[tuple[int, int]] = set()
-        self._prev_mascot_pos: set[tuple[int, int]] = set()
+        self._frame_text: dict[tuple[int, int], str] = {}
+        # What the effect and mascot drew last frame, and the positions they destroyed for the first time
+        self._grid: dict[tuple[int, int], Cell] = {}
+        self._mascot_grid: dict[tuple[int, int], Cell] = {}
+        self._fresh: set[tuple[int, int]] = set()
 
         # Timing
         self._imminent_early_start = 0
@@ -243,9 +254,7 @@ class UnifiedEffect:
             self._inner = None
             self._bg_buffer = {}
             self._touched = set()
-            self._frame = {}
-            self._prev_effect_pos = set()
-            self._prev_mascot_pos = set()
+            self._init_persistent_frame()
 
     @property
     def is_done(self) -> bool:
@@ -293,6 +302,9 @@ class UnifiedEffect:
     def _start_inner_effect(self) -> None:
         self._capture_background()
         self._init_persistent_frame()
+        _color_cache.clear()  # some effects mix thousands of colours; don't keep them for ever
+        # Frames make thousands of short-lived objects but no cycles, so look for cycles less often
+        gc.set_threshold(100_000)
         inner_seed = self._rng.randrange(2**32)
         effect_class = self._next_effect_class()
         self._last_played = effect_class
@@ -315,9 +327,7 @@ class UnifiedEffect:
         self._inner = None
         self._bg_buffer = {}
         self._touched = set()
-        self._frame = {}
-        self._prev_effect_pos = set()
-        self._prev_mascot_pos = set()
+        self._init_persistent_frame()
         self._cackle_start = self._tick_count
         self._cackle_end = self._tick_count + round(5 * FPS)
 
@@ -331,63 +341,23 @@ class UnifiedEffect:
                 self._bg_buffer[cell.coordinates] = cell
         self._touched = set()
 
-    def _overlay(self, base: dict[tuple[int, int], Cell], top: list[Cell]) -> None:
-        """Layer top cells onto base dict, inheriting bg when top has bg=None."""
-        for cell in top:
-            pos = cell.coordinates
-            if cell.bg is not None:
-                base[pos] = cell
-            else:
-                under = base.get(pos)
-                bg = under.bg if under is not None else None
-                if bg is None:
-                    bg_cell = self._bg_buffer.get(pos)
-                    if bg_cell is not None:
-                        bg = bg_cell.bg
-                base[pos] = Cell(
-                    character=cell.character,
-                    coordinates=cell.coordinates,
-                    fg=cell.fg,
-                    bg=bg,
-                )
-
-    def _base_cell(self, pos: tuple[int, int]) -> Cell | None:
-        """Return the base cell for a position (touched → destroyed, else None/transparent)."""
-        if pos in self._touched:
-            return Cell(character=" ", coordinates=pos, fg=None, bg=_DESTROYED_BG)
-        return None  # Transparent — PTY shows through
-
     def _init_persistent_frame(self) -> None:
-        """Build the initial persistent frame at ACTIVE start."""
-        self._frame = {}  # Empty — only touched/effect/mascot positions added
-        self._prev_effect_pos = set()
-        self._prev_mascot_pos = set()
+        """Start with nothing on screen: every position is transparent."""
+        self._frame = {}
+        self._frame_text = {}
+        self._grid = {}
+        self._mascot_grid = {}
+        self._fresh = set()
 
     def _composite(self, inner_outputs: list[OutputMessage]) -> list[OutputMessage]:
-        """Delta-based compositing: restore previous positions, apply new ones."""
-        w, h = self._width, self._height
-        if w <= 0 or h <= 0:
+        """Layer the effect and mascot over the terminal.
+
+        Every visible cell has to be sent every frame, but few of them change, so each one's JSON is
+        kept and only rebuilt when it does.
+        """
+        if self._width <= 0 or self._height <= 0:
             return inner_outputs
 
-        frame = self._frame
-
-        # Restore previous mascot positions to base
-        for pos in self._prev_mascot_pos:
-            base = self._base_cell(pos)
-            if base is not None:
-                frame[pos] = base
-            else:
-                frame.pop(pos, None)  # Remove → transparent
-
-        # Restore previous effect positions to base
-        for pos in self._prev_effect_pos:
-            base = self._base_cell(pos)
-            if base is not None:
-                frame[pos] = base
-            else:
-                frame.pop(pos, None)
-
-        # Extract effect cells from inner outputs
         passthrough: list[OutputMessage] = []
         effect_cells: list[Cell] = []
         for msg in inner_outputs:
@@ -395,34 +365,78 @@ class UnifiedEffect:
                 effect_cells.extend(msg.cells)
             else:
                 passthrough.append(msg)
+        mascot = self._render_mascot()
+        mascot_cells = mascot[0].cells if mascot else []  # type: ignore[union-attr]
 
-        # Apply touched mask for newly touched positions
+        grid = inner_outputs[0].grid if len(inner_outputs) == 1 and isinstance(inner_outputs[0], OutputCells) else None
+        if grid is None:
+            grid = {}
+            for cell in effect_cells:
+                pos = cell.coordinates
+                if cell.bg is None and pos in grid and grid[pos].bg is not None:
+                    cell = Cell(cell.character, pos, cell.fg, grid[pos].bg)  # stacked on an earlier cell
+                grid[pos] = cell
+        mascot_grid = {cell.coordinates: cell for cell in mascot_cells}
+
+        # Which of the effect's cells differ from last frame, and which positions it left
+        last = self._grid
+        gone: Iterable[tuple[int, int]] = ()
+        if len(grid) == len(last) and all(map(is_, grid, last)):  # the same positions in the same order
+            changed: Iterable[Cell] = compress(grid.values(), map(is_not, grid.values(), last.values()))
+        else:
+            get = last.get
+            changed = [cell for pos, cell in grid.items() if get(pos) is not cell]
+            gone = last.keys() - grid.keys()
+        # These need another look even if their cell is the same
+        again = [grid[pos] for pos in chain(self._fresh, self._mascot_grid, mascot_grid) if pos in grid]
+
+        # A cell without a background takes the one beneath it: black if the position was destroyed
+        # in an earlier frame, else the terminal's.
+        frame, text = self._frame, self._frame_text
+        touched, behind = self._touched, self._bg_buffer
         destructive = getattr(self._inner, 'destructive', True)
-        cur_effect_pos: set[tuple[int, int]] = set()
-        for cell in effect_cells:
+        fresh: set[tuple[int, int]] = set()  # destroyed this frame, so they turn black in the next
+        under: dict[tuple[int, int], Color | None] = {}
+
+        def show(pos: tuple[int, int], character: str, fg: Color | None, bg: Color | None) -> None:
+            old = frame.get(pos)
+            if old is None or old.bg != bg or old.fg != fg or old.character != character:
+                frame[pos] = Cell(character, pos, fg, bg)
+                text[pos] = cell_json(character, pos, fg, bg)
+
+        for cell in chain(changed, again):
             pos = cell.coordinates
-            cur_effect_pos.add(pos)
-            if destructive or cell.bg is not None:
-                self._touched.add(pos)
+            bg = cell.bg
+            if pos not in touched or pos in fresh:
+                if destructive or bg is not None:
+                    touched.add(pos)
+                    fresh.add(pos)
+                if bg is None and pos in behind:
+                    bg = behind[pos].bg
+            elif bg is None:
+                bg = _DESTROYED_BG
+            if pos in mascot_grid:
+                under[pos] = bg
+            else:
+                show(pos, cell.character, cell.fg, bg)
+        for pos, cell in mascot_grid.items():
+            bg = cell.bg or under.get(pos) or (_DESTROYED_BG if pos in touched and pos not in grid else None)
+            if bg is None and pos in behind:
+                bg = behind[pos].bg
+            show(pos, cell.character, cell.fg, bg)
+        for pos in chain(gone, self._mascot_grid):
+            if pos in grid or pos in mascot_grid:
+                continue
+            if pos in touched:
+                show(pos, " ", None, _DESTROYED_BG)
+            else:  # transparent again: the terminal shows through
+                frame.pop(pos, None)
+                text.pop(pos, None)
+        self._grid, self._mascot_grid, self._fresh = grid, mascot_grid, fresh
 
-        # Overlay effect cells
-        self._overlay(frame, effect_cells)
-
-        # Overlay mascot
-        cur_mascot_pos: set[tuple[int, int]] = set()
-        mascot_msgs = self._render_mascot()
-        if mascot_msgs:
-            mascot_msg = mascot_msgs[0]
-            assert isinstance(mascot_msg, OutputCells)
-            for cell in mascot_msg.cells:
-                cur_mascot_pos.add(cell.coordinates)
-            self._overlay(frame, mascot_msg.cells)
-
-        self._prev_effect_pos = cur_effect_pos
-        self._prev_mascot_pos = cur_mascot_pos
-
-        cells = list(frame.values())
-        return passthrough + [OutputCells(cells=cells)] if cells else passthrough
+        if not frame:
+            return passthrough
+        return passthrough + [OutputCells(list(frame.values()), cells_json(text.values()))]
 
     _PHASE_TO_STATE = {
         UnifiedPhase.WATCHING: "watching",
@@ -451,9 +465,10 @@ class UnifiedEffect:
             return []
         key = self._mascot_cache_key_for(state)
         if key != self._mascot_cache_key:
-            self._mascot_cache = render_mascot(state, self._tick_count, self._width, self._height)
+            cells = render_mascot(state, self._tick_count, self._width, self._height)
+            self._mascot_cache = [OutputCells(cells, OutputCells(cells).to_json())] if cells else []
             self._mascot_cache_key = key
-        return [OutputCells(cells=self._mascot_cache)] if self._mascot_cache else []
+        return self._mascot_cache
 
     # -- Main tick --------------------------------------------------------
 

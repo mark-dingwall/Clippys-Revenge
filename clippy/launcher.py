@@ -326,7 +326,7 @@ def _show_startup(
             print(f"  {_GREEN}Rust-optimised mode{_RESET}", file=sys.stderr)
         else:
             print(
-                f"  {_AMBER}Pure Python mode{_RESET} — see README.md for Rust acceleration",
+                f"  {_AMBER}Pure Python mode{_RESET}",
                 file=sys.stderr,
             )
 
@@ -721,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
             if using_native:
                 toast = "Rust-optimised mode | CLIPPY_NO_TOAST=1 to hide"
             else:
-                toast = "Python mode | see README.md for Rust speed | CLIPPY_NO_TOAST=1 to hide"
+                toast = "Python mode | CLIPPY_NO_TOAST=1 to hide"
 
         from clippy.demo import demo_run
         try:
