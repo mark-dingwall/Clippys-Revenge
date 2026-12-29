@@ -83,6 +83,7 @@ for rc_file in "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOM
     grep -Fqxs "$HOMEBREW_COMMENT" "$rc_file" || continue
     echo ""
     warn "The installer added a line to $rc_file that puts Homebrew first on your PATH."
+    warn "Clippy needed it to find a newer Python than Apple's."
     warn "Anything that relies on Homebrew's Python, or on other Homebrew programs, may"
     warn "break without it. Only remove it if you're sure nothing else needs it."
     answer=""

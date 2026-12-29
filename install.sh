@@ -81,6 +81,7 @@ offer_homebrew_python() {
     esac
 
     warn "Homebrew's Python is installed, but your PATH finds an older one first."
+    info "Clippy needs Python 3.10 or newer, and runs whichever python3 comes first."
     if grep -qs '^[^#]*brew shellenv' "$rc_file"; then
         info "$rc_file already sets up Homebrew. Open a new terminal before running clippy."
     else
