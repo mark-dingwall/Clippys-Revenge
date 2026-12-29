@@ -334,7 +334,8 @@ class PaperclipsEffect:
     def _pty_cells(self) -> dict[tuple[int, int], str]:
         """The terminal's text by position. While the terminal prints, most screens are replaced unread."""
         if self._screen is not None:
-            self._screen_text, self._screen = screen_text(self._screen), None
+            screen, self._screen = self._screen, None  # first, so a bad screen fails only once
+            self._screen_text = screen_text(screen)
         return self._screen_text
 
     def on_pty_update(self, update: PTYUpdate) -> None:

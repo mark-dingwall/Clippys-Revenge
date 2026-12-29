@@ -485,3 +485,16 @@ def test_a_bad_screen_does_not_stop_an_effect(name):
     step(unified, [good])
     for tick in range(300):  # step() lets errors through
         step(unified, [good.replace('"a"', '"\\q"', 1)] if tick == 20 else [])
+
+
+@pytest.mark.parametrize("name", ["invaders", "paperclips"])
+def test_an_unreadable_screen_is_only_tried_once(name):
+    """Otherwise every frame would fail until the next screen arrives."""
+    import importlib
+
+    module = importlib.import_module(f"clippy.effects.{name}")
+    effect = getattr(module, f"{name.capitalize()}Effect")(seed=5, idle_secs=0)
+    effect.on_pty_update(read_message(_screen([_cell("a")]).replace("[3, 4]", "[[3], 4]")))
+    with pytest.raises(TypeError):
+        effect._pty_cells
+    assert effect._pty_cells == {}
