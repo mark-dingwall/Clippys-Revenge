@@ -144,18 +144,6 @@ def _highlight_python(s: str, theme: DemoTheme) -> str:
     return "".join(result)
 
 
-def _render_toast(msg: str, width: int, is_native: bool, writer) -> None:
-    """Render a full-width toast bar at the top of the screen."""
-    padded = msg.center(width)[:width]
-    if is_native:
-        bg = "\033[48;2;20;60;20m"
-        fg = "\033[38;2;120;220;120m"
-    else:
-        bg = "\033[48;2;60;50;15m"
-        fg = "\033[38;2;220;190;80m"
-    writer(move_to(0, 0) + bg + fg + padded + RESET)
-
-
 def _render_ide_template(width: int, height: int, writer, theme: DemoTheme) -> None:
     """Write the fake IDE background to the terminal (no flush)."""
     rows = build_template(width, height)
@@ -232,8 +220,6 @@ def demo_run(
     sleep=None,
     writer=None,
     flush=None,
-    toast: str | None = None,
-    toast_is_native: bool = False,
     theme: DemoTheme | None = None,
 ) -> None:
     """Run an effect in demo mode, rendering directly to terminal.
@@ -271,21 +257,15 @@ def demo_run(
     template = _template_cells(width, height, theme)
     prev_drawn: set[tuple[int, int]] = set()
 
-    toast_frames = int(2.0 * fps) if toast else 0
-    frame_count = 0
-
     writer(ALT_SCREEN_ON)
     writer(HIDE_CURSOR)
     writer(CLEAR)
     _render_ide_template(width, height, writer, theme)
-    if toast:
-        _render_toast(toast, width, toast_is_native, writer)
     flush()
 
     try:
         while True:
             frame_start = clock()
-            frame_count += 1
 
             outputs = effect.tick()
             drawn = _drawn_positions(outputs)
@@ -295,15 +275,6 @@ def demo_run(
             if outputs or prev_drawn:
                 render_frame(outputs, writer, flush)
             prev_drawn = drawn
-
-            if toast:
-                if frame_count <= toast_frames:
-                    _render_toast(toast, width, toast_is_native, writer)
-                    flush()
-                elif frame_count == toast_frames + 1:
-                    # Restore title bar underneath
-                    writer(move_to(0, 0) + theme.bar_bg + theme.ide_fg + rows[0] + RESET)
-                    flush()
 
             # Stop if effect declares itself done
             if effect.is_done:

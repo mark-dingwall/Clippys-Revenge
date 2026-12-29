@@ -18,12 +18,6 @@ pytest-of-*/
 # Codex artifacts
 .codex
 
-# Rust build artifacts
-native/target/
-*.so
-*.pyd
-*.dll
-
 # Editor artifacts
 *.swp
 *.swo
