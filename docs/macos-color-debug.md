@@ -1,89 +1,54 @@
-# macOS black-and-white effects — debugging notes
+# Clippy on macOS: debugging notes
 
-## Symptom
+Checked in December 2026 on macOS 27.2 (Apple Silicon) with tattoy 0.1.8 and Python 3.15.
 
-On macOS, all effects render in black and white in real (tattoy) mode, even
-though the Mac terminal has been confirmed to support true color. Effects look
-correct on Linux.
+## Clippy never appears (fixed)
 
-## Most likely cause: truecolor is never advertised to tattoy
+Tattoy opened a normal-looking shell with no mascot, and shaking the cursor did nothing.
+Tattoy hides plugin errors, so nothing was reported. There were two causes:
 
-In real mode, effects do **not** draw to the terminal themselves. The pipeline is:
+- Tattoy ran `clippy/unified_runner.py` in place. Python puts a script's folder first on
+  `sys.path`, so `clippy/types.py` shadowed the standard library's `types` and the plugin crashed
+  on Python 3.15. The launcher now runs a copy from `~/.cache/clippys-revenge/`.
+- `bin/clippy` used `python3 -m clippy.launcher`, which prefers a `clippy/` folder in the current
+  directory. Running an installed `clippy` inside a checkout used the checkout's code.
 
-```
-launcher.py  →  os.execvp(tattoy)  →  tattoy renders the composited frame to the terminal
-```
+## Black-and-white effects in Apple's Terminal (worked around)
 
-Effects emit colors as RGBA floats over JSON (`clippy/types.py`). **tattoy** (the
-Rust compositor) is what decides whether to write 24-bit color escapes
-(`\033[38;2;r;g;b m`) or downgrade to 256/16-color/monochrome. That decision is
-made by tattoy's terminal-capability detection, which conventionally keys off the
-**`COLORTERM`** environment variable (`truecolor` or `24bit`). There is no
-reliable in-band way to *query* a terminal for truecolor, so programs rely on
-this out-of-band env signal.
+Effects were in colour with `--demo`, but black and white under tattoy.
 
-The launcher hands off to tattoy here (`clippy/launcher.py`, end of `main()`):
+- **Cause:** tattoy writes colours with colons, `ESC[38:2::R:G:Bm`. Terminal skips the colons, so it
+  reads one meaningless number and ignores it. Demo mode uses the older semicolon form,
+  `ESC[38;2;R;G;Bm`, which Terminal does read.
+- **Workaround:** in Terminal, `clippy` runs tattoy inside a pseudo-terminal and rewrites its colour
+  codes with semicolons (`clippy/color_compat.py`). Other terminals still launch tattoy directly.
+- **Not the cause:** `COLORTERM`. Tattoy sets it to `truecolor` itself (`run.rs`), and no tattoy
+  setting changes the colour format.
 
-```python
-os.execvp(tattoy_path, [tattoy_path, "--config-dir", config_path])
-```
+### When it switches on
 
-It sets `PYTHONPATH`, `CLIPPY_EFFECTS`, and `CLIPPY_SHAKE` — but it **never sets
-`COLORTERM`**. tattoy inherits whatever environment the user's shell had.
+Only when `TERM_PROGRAM=Apple_Terminal` and `COLORTERM=truecolor`. Terminal sets `COLORTERM` only
+when its full-colour support is active. Without that support (older macOS versions, or a profile not
+declared as `xterm-256color`), the rewritten codes would show up as blinking or inverted text.
 
-Confirmed: `COLORTERM` and `TERM` appear nowhere in the codebase
-(`grep -ri 'COLORTERM\|truecolor\|24bit' .` only hits comments/escape builders).
-
-### Why this hits macOS specifically
-
-- On Linux, the desktop terminal almost always exports `COLORTERM=truecolor`,
-  so tattoy detects it and renders full color. (This is why it "works on our
-  machines.")
-- On macOS that is frequently **not** set, even on truecolor-capable terminals:
-  Apple's Terminal.app never exports it; iTerm2 does, but login-shell / tmux /
-  SSH setups commonly strip it.
-
-So the terminal genuinely supports truecolor, but the running tattoy process is
-never told, falls back to a degraded color mode, and effects appear black & white.
-
-The "the Mac terminal supports true colour" fact is real but beside the point —
-what matters is whether the *process* sees the advertisement in its environment,
-not whether the emulator is capable.
-
-## How to confirm (on a Mac)
-
-1. Run `clippy --demo fire`. Demo mode (`clippy/demo.py`) emits 24-bit escapes
-   **directly**, bypassing tattoy. If the demo is colorful but real mode is B&W,
-   the problem is isolated to the tattoy launch path — strongly confirming the
-   env-detection theory.
-2. Check the environment in that terminal:
-   ```bash
-   echo "COLORTERM=$COLORTERM  TERM=$TERM"
-   ```
-   If `COLORTERM` is empty (or `TERM` is a bare `xterm` rather than
-   `xterm-256color`), that's the smoking gun.
-3. Quick proof: `COLORTERM=truecolor clippy`. If color comes back, confirmed.
-
-## Proposed fix (small)
-
-Have the launcher guarantee the signal before exec'ing tattoy — set it only if
-absent, so a deliberate user override (e.g. `COLORTERM=` to force a downgrade) is
-respected. Right before the `execvp` in `main()`:
-
-```python
-# Advertise truecolor to tattoy if the environment hasn't already.
-# macOS terminals often support truecolor without exporting COLORTERM.
-os.environ.setdefault("COLORTERM", "truecolor")
+```bash
+CLIPPY_COLOR_COMPAT=off clippy   # never convert
+CLIPPY_COLOR_COMPAT=on clippy    # always convert, e.g. over SSH from Terminal
 ```
 
-`COLORTERM` is the variable that gates truecolor; `TERM` mainly affects the
-256-color tier. Start with `COLORTERM`. A test should assert the launcher sets it
-before `execvp` (and does not clobber an existing value).
+`on` also suits other terminals with this problem, as long as they read the semicolon form. To check
+one, run this in it, outside `clippy`. Conversion helps if only `SEMICOLONS` is orange:
 
-## Caveats
+```bash
+printf '\033[38:2::255:80:0mCOLONS\033[0m  \033[38;2;255;80;0mSEMICOLONS\033[0m\n'
+```
 
-- This is a hypothesis grounded in the code, **not** a verified repro — it has
-  not been reproduced on a Mac. Step 1 above is the cheap test.
-- If the demo **also** renders B&W on the Mac, then it is not the environment at
-  all and the problem is further upstream (terminal profile / SSH / tmux `Tc`
-  capability), which would need to be chased separately.
+### Cost
+
+With fire burning on a 200x60 screen (Apple M6, no Rust module), the converter used 0.7% of a CPU
+core, next to about 20% each for fire and tattoy. The frame rate did not change.
+
+### When it can go
+
+Once tattoy can write the semicolon form itself. Its maintainer has suggested a setting for that:
+[tattoy #105](https://github.com/tattoy-org/tattoy/issues/105).

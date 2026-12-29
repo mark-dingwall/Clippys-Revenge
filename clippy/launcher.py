@@ -14,8 +14,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # ANSI colour constants
@@ -89,15 +91,56 @@ def find_tattoy() -> str | None:
 
 
 def ensure_executable(path: Path) -> None:
-    """Add shebang if missing and set +x. Idempotent."""
+    """Normalize shebang to the running interpreter and set +x. Idempotent.
+
+    Tattoy spawns plugin scripts via their shebang, so the recorded interpreter
+    must be absolute and must match the one running the launcher — otherwise
+    a uv-managed or non-PATH Python won't propagate to plugins. Shebangs can't
+    quote spaces, so interpreters under such paths fall back to `env python3`.
+    """
     try:
+        interpreter = sys.executable
+        if not interpreter or " " in interpreter:
+            interpreter = "/usr/bin/env python3"
+        desired = f"#!{interpreter}"
         content = path.read_text()
-        if not content.startswith("#!"):
-            path.write_text("#!/usr/bin/env python3\n" + content)
+        if content.startswith("#!"):
+            first_nl = content.find("\n")
+            current_shebang = content[:first_nl] if first_nl != -1 else content
+            if current_shebang != desired:
+                rest = content[first_nl + 1:] if first_nl != -1 else ""
+                path.write_text(desired + "\n" + rest)
+        else:
+            path.write_text(desired + "\n" + content)
         current = path.stat().st_mode
         path.chmod(current | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     except OSError as e:
         print(f"clippy: could not make {path} executable: {e}", file=sys.stderr)
+
+
+def _stage_unified_runner() -> str:
+    """Copy unified_runner.py into the cache dir and normalize its shebang.
+
+    Running it in place would put clippy/ first on sys.path, where types.py
+    shadows the stdlib `types` module and can crash the plugin at startup.
+    Copying also stops ensure_executable() rewriting a tracked checkout.
+    """
+    runner_src = Path(__file__).resolve().parent / "unified_runner.py"
+    cache_dir = Path.home() / ".cache" / "clippys-revenge"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    runner = cache_dir / "unified_runner.py"
+
+    # Swap it in whole, so a concurrent launch never runs a partial file.
+    fd, tmp_name = tempfile.mkstemp(dir=cache_dir, prefix=".unified_runner-")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copy2(runner_src, tmp)
+        ensure_executable(tmp)
+        os.replace(tmp, runner)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return str(runner)
 
 
 def _escape_toml_string(s: str) -> str:
@@ -295,7 +338,9 @@ def generate_config(
 class _ClippyArgumentParser(argparse.ArgumentParser):
     """ArgumentParser subclass that prepends the Clippy mascot to --help."""
 
-    def format_help(self) -> str:
+    def format_help(self, formatter: Any = None) -> str:
+        # Python 3.15 added the optional formatter argument.
+        args = () if formatter is None else (formatter,)
         lines: list[str] = []
         _print_clippy_message(
             "It looks like you're trying to get help!",
@@ -303,7 +348,7 @@ class _ClippyArgumentParser(argparse.ArgumentParser):
             file=lines,
         )
         lines.append("")
-        lines.append(super().format_help())
+        lines.append(super().format_help(*args))
         return "\n".join(lines)
 
 
@@ -653,6 +698,9 @@ def main(argv: list[str] | None = None) -> int:
     # Require tattoy
     tattoy_path = find_tattoy()
     if tattoy_path is None:
+        install_cmd = "cargo install tattoy"
+        if sys.platform == "darwin" and shutil.which("brew"):
+            install_cmd = "brew install tattoy-org/tap/tattoy"
         _print_clippy_message(
             "It looks like you're trying to launch Clippy!",
             [
@@ -663,14 +711,13 @@ def main(argv: list[str] | None = None) -> int:
                 "",
                 "Install tattoy for the full experience:",
                 "  https://tattoy.sh",
-                "  Or:  cargo install tattoy",
+                f"  Or:  {install_cmd}",
             ],
         )
         return 1
 
     # Use unified runner as the plugin entry point
-    runner_path = str(Path(__file__).resolve().parent / "unified_runner.py")
-    ensure_executable(Path(runner_path))
+    runner_path = _stage_unified_runner()
 
     # Set PYTHONPATH so the effect subprocess can import clippy.*
     project_root = str(Path(__file__).resolve().parent.parent)
@@ -702,7 +749,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
         input()
 
-    os.execvp(tattoy_path, [tattoy_path, "--config-dir", config_path])
+    tattoy_argv = [tattoy_path, "--config-dir", config_path]
+
+    from clippy import color_compat
+    if color_compat.needs_conversion():
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return color_compat.run(tattoy_argv)
+
+    os.execvp(tattoy_path, tattoy_argv)
     return 0  # unreachable, but keeps the type checker happy
 
 

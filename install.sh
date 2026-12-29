@@ -38,6 +38,70 @@ ok()    { printf '\033[1;32m::\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33m::\033[0m %s\n' "$*"; }
 err()   { printf '\033[1;31m::\033[0m %s\n' "$*" >&2; }
 
+# The file a bash login shell reads. Bash stops at the first one that exists, so
+# creating .bash_profile would hide the others.
+bash_login_file() {
+    local name
+    for name in .bash_profile .bash_login .profile; do
+        if [ -e "$HOME/$name" ]; then
+            printf '%s\n' "$HOME/$name"
+            return
+        fi
+    done
+    printf '%s\n' "$HOME/.bash_profile"
+}
+
+python_ok() {
+    "$1" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1
+}
+
+# Homebrew's Python can be installed but hidden behind Apple's older one. Offer
+# to put Homebrew first. uninstall.sh looks for this comment and line.
+HOMEBREW_COMMENT="# Added by Clippy's Revenge installer: put Homebrew first"
+
+offer_homebrew_python() {
+    local brew="" candidate rc_file line answer=""
+    for candidate in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+        if [ -x "$candidate" ] && python_ok "$(dirname "$candidate")/python3"; then
+            brew="$candidate"
+            break
+        fi
+    done
+    [ -n "$brew" ] || return 0  # the version check below explains what to do
+
+    line="eval \"\$($brew shellenv)\""
+    case "$(basename "${SHELL:-/bin/zsh}")" in
+        zsh)  rc_file="$HOME/.zprofile" ;;
+        bash) rc_file="$(bash_login_file)" ;;
+        *)
+            err "Homebrew's Python is installed, but your PATH finds an older one first."
+            err "Put $(dirname "$brew") before /usr/bin on your PATH, then run this again."
+            exit 1
+            ;;
+    esac
+
+    warn "Homebrew's Python is installed, but your PATH finds an older one first."
+    info "Clippy needs Python 3.10 or newer, and runs whichever python3 comes first."
+    if grep -qs '^[^#]*brew shellenv' "$rc_file"; then
+        info "$rc_file already sets up Homebrew. Open a new terminal before running clippy."
+    else
+        info "This line in $rc_file puts Homebrew's programs first, for everything you run:"
+        info "  $line"
+        printf '    Add it? [y/N] '
+        { read -r answer </dev/tty; } 2>/dev/null || true
+        case "$answer" in
+            [Yy]*) ;;
+            *)
+                err "Not added. Add it yourself, open a new terminal, then run this again."
+                exit 1
+                ;;
+        esac
+        printf '\n%s\n%s\n' "$HOMEBREW_COMMENT" "$line" >> "$rc_file"
+        ok "Added to $rc_file. Open a new terminal before running clippy."
+    fi
+    eval "$("$brew" shellenv)"
+}
+
 # -- Root check -------------------------------------------------------------
 
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
@@ -81,6 +145,9 @@ if [[ "${OSTYPE:-}" == darwin* ]] && ! xcode-select -p >/dev/null 2>&1; then
 fi
 
 # Python 3.10+
+if [[ "${OSTYPE:-}" == darwin* ]] && ! python_ok python3; then
+    offer_homebrew_python
+fi
 if ! command -v python3 &>/dev/null; then
     err "python3 not found. Install Python 3.10+ and try again."
     exit 1
@@ -93,7 +160,8 @@ py_minor="${py_version##*.}"
 if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 10 ]; }; then
     err "Python 3.10+ required (found $py_version)."
     if [[ "${OSTYPE:-}" == darwin* ]]; then
-        err "On macOS:  brew install python@3.11"
+        err "Get a newer one from https://www.python.org/downloads/"
+        err "or with Homebrew (https://brew.sh):  brew install python"
     fi
     exit 1
 fi
@@ -121,7 +189,10 @@ if [ -n "$tattoy_bin" ]; then
     ok "tattoy found at $tattoy_bin"
 else
     warn "tattoy not found (needed at runtime, not for install)."
-    if command -v cargo &>/dev/null; then
+    if [[ "${OSTYPE:-}" == darwin* ]] && command -v brew &>/dev/null; then
+        info "Install tattoy before running clippy:"
+        info "  brew install tattoy-org/tap/tattoy"
+    elif command -v cargo &>/dev/null; then
         answer="n"
         printf '    Install tattoy via cargo? [Y/n] '
         { read -r answer </dev/tty; } 2>/dev/null || true
@@ -154,6 +225,7 @@ if [ "$LOCAL" = true ]; then
             exit 1
         fi
     fi
+    mkdir -p "$(dirname "$INSTALL_DIR")"
     if ! cp -r "$SCRIPT_DIR" "$INSTALL_DIR"; then
         err "Failed to copy files to $INSTALL_DIR."
         exit 1
@@ -214,7 +286,13 @@ case ":$PATH:" in
         warn "$BIN_DIR is not on your PATH."
         case "$(basename "${SHELL:-/bin/bash}")" in
             zsh)  rc_file="$HOME/.zshrc" ;;
-            *)    rc_file="$HOME/.bashrc" ;;
+            *)
+                rc_file="$HOME/.bashrc"
+                # macOS terminals open login shells, which skip .bashrc.
+                if [[ "${OSTYPE:-}" == darwin* ]]; then
+                    rc_file="$(bash_login_file)"
+                fi
+                ;;
         esac
         export_line='export PATH="$HOME/.local/bin:$PATH"'
         if [ -t 0 ] || [ -r /dev/tty ]; then

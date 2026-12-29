@@ -5,6 +5,25 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path_factory, monkeypatch):
+    """Keep logs, config and themes out of the developer's real home folder."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
+def _neutral_terminal(monkeypatch):
+    """Give the same results whichever terminal the tests are started from."""
+    for name in ("TERM_PROGRAM", "COLORTERM", "CLIPPY_COLOR_COMPAT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_native_build(monkeypatch):
+    """Stop launcher tests building and installing the Rust module for real."""
+    monkeypatch.setattr("clippy.launcher._try_build_native", lambda: False)
+
+
 @pytest.fixture
 def sample_pty_update_json():
     return '{"pty_update": {"size": [80, 24], "cells": [{"character": "A", "coordinates": [0, 0], "fg": [1.0, 1.0, 1.0, 1.0], "bg": [0.0, 0.0, 0.0, 1.0]}]}}'

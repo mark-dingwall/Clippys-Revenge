@@ -172,6 +172,52 @@ def _render_ide_template(width: int, height: int, writer, theme: DemoTheme) -> N
             writer(move_to(0, y) + theme.ide_bg + _highlight_python(row, theme) + RESET)
 
 
+_ANSI_RE = re.compile(r"\033\[([0-9;?]*)([A-Za-z])")
+
+
+def _template_cells(width: int, height: int, theme: DemoTheme) -> dict[tuple[int, int], str]:
+    """Map each template position to the ANSI string that redraws just that cell."""
+    chunks: list[str] = []
+    _render_ide_template(width, height, chunks.append, theme)
+    text = "".join(chunks)
+    cells: dict[tuple[int, int], str] = {}
+    x = y = i = 0
+    style = ""
+    while i < len(text):
+        m = _ANSI_RE.match(text, i)
+        if m is None:
+            cells[(x, y)] = move_to(x, y) + style + text[i] + RESET
+            x += 1
+            i += 1
+            continue
+        if m.group(2) == "H":
+            row, col = m.group(1).split(";")
+            x, y = int(col) - 1, int(row) - 1
+        elif m.group() == RESET:
+            style = ""
+        else:
+            style += m.group()
+        i = m.end()
+    return cells
+
+
+def _drawn_positions(outputs: list[OutputMessage]) -> set[tuple[int, int]]:
+    """Terminal cells that render_frame() paints for these outputs."""
+    drawn: set[tuple[int, int]] = set()
+    for out in outputs:
+        if isinstance(out, OutputCells):
+            drawn.update(cell.coordinates for cell in out.cells)
+        elif isinstance(out, OutputText):
+            x, y = out.coordinates
+            drawn.update((x + i, y) for i in range(len(out.text)))
+        elif isinstance(out, OutputPixels):
+            drawn.update(
+                (p.coordinates[0], p.coordinates[1] // 2)
+                for p in out.pixels if p.color is not None
+            )
+    return drawn
+
+
 # ---------------------------------------------------------------------------
 # Demo loop
 # ---------------------------------------------------------------------------
@@ -221,6 +267,10 @@ def demo_run(
     ]
     effect.on_pty_update(PTYUpdate(size=(width, height), cells=demo_cells, cursor=(0, 0)))
 
+    # Each tick emits a full frame; cells missing from it are transparent.
+    template = _template_cells(width, height, theme)
+    prev_drawn: set[tuple[int, int]] = set()
+
     toast_frames = int(2.0 * fps) if toast else 0
     frame_count = 0
 
@@ -238,8 +288,13 @@ def demo_run(
             frame_count += 1
 
             outputs = effect.tick()
-            if outputs:
+            drawn = _drawn_positions(outputs)
+            for pos in prev_drawn - drawn:
+                if pos in template:
+                    writer(template[pos])
+            if outputs or prev_drawn:
                 render_frame(outputs, writer, flush)
+            prev_drawn = drawn
 
             if toast:
                 if frame_count <= toast_frames:
