@@ -169,6 +169,18 @@ def test_uninstall_never_touches_the_users_own_homebrew_line(mac):
     assert rc_file.read_text() == mac.line + "\n"
 
 
+@pytest.mark.parametrize("after_comment", ["", "export A=1\n{line}\n", "# {line}\n"])
+def test_uninstall_ignores_a_comment_without_its_line(mac, after_comment):
+    """The line was removed, moved or switched off by hand, so nothing is ours."""
+    text = f"{COMMENT}\n" + after_comment.format(line=mac.line)
+    rc_file = mac.home / ".zprofile"
+    rc_file.write_text(text)
+    code, output = mac.run("uninstall.sh", answer="y")
+    assert code == 0, output
+    assert "Remove it?" not in output
+    assert rc_file.read_text() == text
+
+
 def test_uninstall_edits_through_a_symlink(mac):
     dotfile = mac.home / "dotfiles-zprofile"
     dotfile.write_text(f"a\n\n{COMMENT}\n{mac.line}\nb\n")
