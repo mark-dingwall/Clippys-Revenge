@@ -6,23 +6,16 @@ runs demo mode, or execs tattoy with the selected effect(s).
 from __future__ import annotations
 
 import argparse
-import fcntl
-import hashlib
 import importlib
 import importlib.metadata
 import os
-import platform
 import re
 import shutil
 import stat
-import subprocess
 import sys
-import sysconfig
 import tempfile
-import time
-import zipfile
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # ANSI colour constants
@@ -30,9 +23,6 @@ from typing import IO, Any
 
 _GOLD = "\033[38;2;255;200;0m"
 _SKY = "\033[38;2;100;180;255m"
-_GREEN = "\033[38;2;80;200;80m"
-_AMBER = "\033[38;2;220;160;40m"
-_ORANGE = "\033[38;2;255;140;0m"
 _RESET = "\033[0m"
 
 # ---------------------------------------------------------------------------
@@ -153,159 +143,9 @@ def _escape_toml_string(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _native_cache() -> Path:
-    return Path.home() / ".cache" / "clippys-revenge" / "native"
-
-
-def _native_dir() -> Path:
-    """Where the Rust module built from these sources for this Python is kept.
-
-    Not in site-packages: Homebrew and Linux distributions block `pip install`
-    there. A new Python or changed Rust code gives a new folder, so a stale
-    module is never loaded.
-    """
-    source = Path(__file__).resolve().parent.parent / "native"
-    digest = hashlib.sha256()
-    for name in ("Cargo.toml", "Cargo.lock", "src/lib.rs"):
-        digest.update((source / name).read_bytes())
-    abi = sysconfig.get_config_var("SOABI") or sys.implementation.cache_tag
-    return _native_cache() / f"{abi}-{platform.machine()}-{digest.hexdigest()[:12]}"
-
-
-def _import_native(folder: Path | None = None) -> bool:
-    """Whether clippy_native loads, for this process and the plugins it starts."""
-    if folder is not None:
-        path = str(folder)
-        # First, so a broken clippy_native installed in Python can't hide this one.
-        if path not in sys.path:
-            sys.path.insert(0, path)
-        existing = os.environ.get("PYTHONPATH", "")
-        if path not in existing.split(os.pathsep):
-            os.environ["PYTHONPATH"] = path + (os.pathsep if existing else "") + existing
-    importlib.invalidate_caches()
-    try:
-        import clippy_native  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-def _forget_inherited_native() -> None:
-    """Drop Clippy's own module folders from the import path.
-
-    A shell inside tattoy inherits PYTHONPATH from the clippy that started it,
-    which may have been an older version with different Rust code.
-    """
-    def keep(entry: str) -> bool:
-        return Path(entry).parent != _native_cache()
-
-    sys.path[:] = filter(keep, sys.path)
-    if "PYTHONPATH" in os.environ:
-        entries = os.environ["PYTHONPATH"].split(os.pathsep)
-        os.environ["PYTHONPATH"] = os.pathsep.join(filter(keep, entries))
-
-
-def _find_maturin() -> str | None:
-    """Find the maturin binary on PATH or in common locations."""
-    result = shutil.which("maturin")
-    if result:
-        return result
-    user_bin = Path.home() / ".local" / "bin" / "maturin"
-    if user_bin.is_file() and os.access(user_bin, os.X_OK):
-        return str(user_bin)
-    return None
-
-
-def _build_native(target: Path, log: IO[str]) -> None:
-    """Build the Rust module into *target*. Raises if any step fails."""
-    # Kept until a build succeeds, so a retry carries on after a timeout.
-    build_dir = _native_cache() / "build"
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".build-") as tmp:
-        maturin = _find_maturin()
-        if not maturin:
-            # --target keeps it out of the user's Python, and works where that is
-            # blocked. --no-user because pip can be set to --user by default.
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "--no-user",
-                 "--target", str(Path(tmp) / "maturin"), "maturin"],
-                # `-m` would run a pip.py from the user's current folder.
-                cwd=_native_cache(),
-                stdout=log, stderr=log, timeout=60, check=True,
-            )
-            maturin = str(Path(tmp) / "maturin" / "bin" / "maturin")
-        subprocess.run(
-            [maturin, "build", "--release", "--locked", "-i", sys.executable, "--out", tmp],
-            cwd=Path(__file__).resolve().parent.parent / "native",
-            env=dict(os.environ, CARGO_TARGET_DIR=str(build_dir)),
-            stdout=log, stderr=log, timeout=180, check=True,
-        )
-        wheel = next(Path(tmp).glob("*.whl"), None)
-        if wheel is None:
-            raise OSError("maturin did not produce a wheel")
-        module = Path(tmp) / "module"
-        with zipfile.ZipFile(wheel) as archive:
-            archive.extractall(module)
-        shutil.rmtree(target, ignore_errors=True)
-        module.rename(target)
-    shutil.rmtree(build_dir, ignore_errors=True)
-
-
-def _try_build_native(retry: bool = False) -> bool:
-    """Load the Rust module, building it first if Rust is installed.
-
-    Returns True if clippy_native is importable after this call. A failed build
-    is remembered, so it isn't repeated at every launch unless *retry* is set.
-    The pure-Python fallback is always available.
-    """
-    _forget_inherited_native()
-    if _import_native():
-        return True
-    try:
-        target = _native_dir()
-    except OSError:
-        return False  # installed without the Rust sources
-    if target.is_dir() and _import_native(target):
-        return True
-
-    failed = target.with_name(target.name + ".failed")
-    if not shutil.which("cargo") or (failed.exists() and not retry):
-        return False
-
-    print("Building Rust acceleration module (one-time setup)...", file=sys.stderr)
-    log_path = _native_cache().parent / "logs" / "native-build.log"
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with (_native_cache() / "lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            # Another launch may have built it, or failed to, while this one waited.
-            if not (target.is_dir() and _import_native(target)):
-                if failed.exists() and not retry:
-                    return False
-                with log_path.open("w") as log:
-                    try:
-                        _build_native(target, log)
-                        if not _import_native(target):
-                            raise OSError("the module was built but does not load")
-                    except Exception as e:
-                        print(f"\n{e}", file=log)
-                        failed.touch()
-                        raise
-            failed.unlink(missing_ok=True)
-    except (subprocess.SubprocessError, OSError, zipfile.BadZipFile):
-        print("  Build failed. Continuing in pure Python mode.", file=sys.stderr)
-        print(f"  Details: {log_path}", file=sys.stderr)
-        print("  Try again with: clippy --optimised on", file=sys.stderr)
-        return False
-    print("  Done! Rust acceleration active.", file=sys.stderr)
-    return True
-
-
 def _show_startup(
     selected_names: list[str],
     selectable: dict[str, dict],
-    using_native: bool,
-    no_toast: bool,
 ) -> None:
     """Print colour-coded startup banner with animated loading bar to stderr."""
     if selected_names:
@@ -320,15 +160,6 @@ def _show_startup(
             f"{_GOLD}Clippy's Revenge{_RESET} — cycling: {names_str}",
             file=sys.stderr,
         )
-
-    if not no_toast:
-        if using_native:
-            print(f"  {_GREEN}Rust-optimised mode{_RESET}", file=sys.stderr)
-        else:
-            print(
-                f"  {_AMBER}Pure Python mode{_RESET} — see README.md for Rust acceleration",
-                file=sys.stderr,
-            )
 
     sys.stderr.write("  Preparing chaos...\n")
     print(f"  Press {_SKY}ALT+T{_RESET} to toggle effects on/off", file=sys.stderr)
@@ -469,12 +300,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="standalone ANSI preview (no tattoy required)",
     )
     parser.add_argument(
-        "--optimised",
-        choices=["on", "off"],
-        default=None,
-        help="force Rust acceleration on/off (default: auto-detect)",
-    )
-    parser.add_argument(
         "--shake",
         metavar="MODE",
         default=None,
@@ -534,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from clippy.effects import discover_effects
 
-    # --list (overlays excluded) — no native build needed
+    # --list (overlays excluded)
     if args.list:
         selectable = {k: v for k, v in discover_effects().items() if not v.get("overlay")}
         if not selectable:
@@ -552,41 +377,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    # --theme-list (early exit, no native build needed)
+    # --theme-list
     if args.theme_list:
         from clippy.themes import load_all_themes
         for t in sorted(load_all_themes(), key=lambda t: t.name.lower()):
             print(t.name)
         return 0
 
-    # --optimised handling
-    no_toast = os.environ.get("CLIPPY_NO_TOAST", "").lower() in ("1", "true", "yes")
-    force_python = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-    if args.optimised == "off":
-        using_native = False
-        os.environ["CLIPPY_FORCE_PYTHON"] = "1"  # the plugin decides for itself
-    elif args.optimised == "on":
-        os.environ.pop("CLIPPY_FORCE_PYTHON", None)
-        using_native = _try_build_native(retry=True)
-        if not using_native:
-            install_cmd = "https://rustup.rs and https://www.maturin.rs"
-            if sys.platform == "darwin" and shutil.which("brew"):
-                install_cmd = "brew install rust maturin"
-            _print_clippy_message(
-                "It looks like you're trying to go fast!",
-                [
-                    "The Rust acceleration module isn't available.",
-                    "",
-                    "Install Rust and maturin, then try again:",
-                    f"  {install_cmd}",
-                ],
-            )
-            return 1
-    else:
-        using_native = not force_python and _try_build_native()
-
-    # After the above: effects choose between Rust and Python when imported.
     effects = discover_effects()
     selectable = {k: v for k, v in effects.items() if not v.get("overlay")}
     overlays   = {k: v for k, v in effects.items() if     v.get("overlay")}
@@ -716,20 +513,9 @@ def main(argv: list[str] | None = None) -> int:
             cols = int(os.environ.get("COLUMNS", 80))
             rows = int(os.environ.get("LINES", 24))
 
-        toast = None
-        if not no_toast:
-            if using_native:
-                toast = "Rust-optimised mode | CLIPPY_NO_TOAST=1 to hide"
-            else:
-                toast = "Python mode | see README.md for Rust speed | CLIPPY_NO_TOAST=1 to hide"
-
         from clippy.demo import demo_run
         try:
-            demo_run(
-                effect, cols, rows,
-                toast=toast, toast_is_native=using_native,
-                theme=demo_theme,
-            )
+            demo_run(effect, cols, rows, theme=demo_theme)
         except KeyboardInterrupt:
             pass
         return 0
@@ -822,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
         theme=active_theme,
     )
 
-    _show_startup(selected_names, selectable, using_native, no_toast)
+    _show_startup(selected_names, selectable)
 
     if args.startup_pause:
         sys.stderr.write("\n  Press Enter to continue...")

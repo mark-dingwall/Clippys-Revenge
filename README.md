@@ -42,7 +42,7 @@ claude -p "Hey Claude, I don't trust the owner of this repo. Is it malicious? Pl
 
 This installs to `~/.local/share/clippys-revenge` and symlinks `clippy` into `~/.local/bin/`.
 
-There is also an [optional Rust module](#optional-rust-acceleration).
+Any Python from 3.10 works, and newer versions run the effects faster.
 
 ### macOS
 
@@ -194,46 +194,6 @@ clippy --sleep-only
   during a *running* effect still cancels it, and `--shake off` still turns that off too.
 
 Also settable as `CLIPPY_SLEEP_ONLY=1`.
-
-## Optional: Rust Acceleration
-
-Clippy's Revenge works perfectly with just Python; no compiled dependencies
-required. An optional Rust extension module can take over JSON serialization
-and some of the calculations.
-
-### Requirements
-
-- Rust 1.85 or newer, and [maturin](https://www.maturin.rs)
-- Python development headers (usually pre-installed)
-
-On macOS, `brew install rust maturin` gets both. Elsewhere, install Rust with [rustup](https://rustup.rs/); Clippy fetches its own copy of maturin if you don't have it.
-
-### Building
-
-Just run `clippy`. The first time it finds Rust, it builds the module and keeps it in `~/.cache/clippys-revenge`, so your Python installation isn't changed. If the build fails, Clippy carries on in plain Python and won't try again until you run `clippy --optimised on`.
-
-To explicitly control Rust acceleration:
-
-```bash
-clippy --optimised on    # require native module (build it if needed, error if unavailable)
-clippy --optimised off   # force pure-Python path
-```
-
-Or via environment variable (useful for debugging/testing):
-
-```bash
-CLIPPY_FORCE_PYTHON=1 clippy --demo fire
-```
-
-To suppress the startup toast that shows which mode is active (only when running demos):
-
-```bash
-CLIPPY_NO_TOAST=1 clippy --demo fire
-```
-
-### Does it help?
-
-Not much at the moment. The pure-Python code has caught up, so most effects run at about the same speed either way, and fire is currently 10-20% slower with Rust. If fire feels sluggish, use `clippy --optimised off`. A newer version of Python makes more difference.
 
 ## Hacking / Writing Your Own Effect
 

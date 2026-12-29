@@ -7,21 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 Color = tuple[float, float, float, float]  # RGBA, 0.0-1.0
-
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
-
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import serialize_cells as _native_serialize_cells
-        from clippy_native import serialize_pixels as _native_serialize_pixels
-    else:
-        raise ImportError("forced")
-except ImportError:
-    _native_serialize_cells = None  # type: ignore[assignment]
-    _native_serialize_pixels = None  # type: ignore[assignment]
 
 # JSON escape for cell characters — most are single printable chars
 _JSON_ESCAPE = {'"': '\\"', '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\t': '\\t'}
@@ -95,43 +85,41 @@ class OutputText:
         )
 
 
+# Character → how it appears in JSON. All ASCII: joining and writing a frame is quicker without wide characters.
+_char_json: dict[str, str] = {chr(i): s for i, s in enumerate(_CHAR_TABLE)}
+
+
+def _json_char(character: str) -> str:
+    ord(character)  # must be one character
+    _char_json[character] = s = json.dumps(character)[1:-1]
+    return s
+
+
+def cell_json(character: str, pos: tuple[int, int], fg: Color | None, bg: Color | None) -> str:
+    """One cell as it appears inside output_cells."""
+    character = _char_json.get(character) or _json_char(character)
+    fg_text = "null" if fg is None else _color_cache.get(fg) or _json_color(fg)
+    bg_text = "null" if bg is None else _color_cache.get(bg) or _json_color(bg)
+    return f'{{"character": "{character}", "coordinates": [{pos[0]}, {pos[1]}], "fg": {fg_text}, "bg": {bg_text}}}'
+
+
 @dataclass(slots=True)
 class OutputCells:
     cells: list[Cell]
+    text: str | None = None  # the finished JSON, if whoever made the cells already has it
+    # The same cells by position, from an effect that draws each position once. Reusing a Cell that
+    # hasn't changed, and a new dict each frame, lets layering skip it.
+    grid: dict[tuple[int, int], Cell] | None = None
 
     def to_json(self) -> str:
-        if _native_serialize_cells is not None:
-            return _native_serialize_cells(self.cells)
-        parts: list[str] = []
-        cc = _color_cache
-        ct = _CHAR_TABLE
-        for c in self.cells:
-            # Inline character escape
-            o = ord(c.character)
-            ch = ct[o] if o < 128 else c.character
-            # Inline color cache lookups
-            fg_color = c.fg
-            if fg_color is not None:
-                fg = cc.get(fg_color)
-                if fg is None:
-                    fg = f"[{fg_color[0]}, {fg_color[1]}, {fg_color[2]}, {fg_color[3]}]"
-                    cc[fg_color] = fg
-            else:
-                fg = "null"
-            bg_color = c.bg
-            if bg_color is not None:
-                bg = cc.get(bg_color)
-                if bg is None:
-                    bg = f"[{bg_color[0]}, {bg_color[1]}, {bg_color[2]}, {bg_color[3]}]"
-                    cc[bg_color] = bg
-            else:
-                bg = "null"
-            parts.append(
-                f'{{"character": "{ch}", '
-                f'"coordinates": [{c.coordinates[0]}, {c.coordinates[1]}], '
-                f'"fg": {fg}, "bg": {bg}}}'
-            )
-        return '{"output_cells": [' + ", ".join(parts) + "]}"
+        if self.text is not None:
+            return self.text
+        return cells_json(cell_json(c.character, c.coordinates, c.fg, c.bg) for c in self.cells)
+
+
+def cells_json(parts: Iterable[str]) -> str:
+    """Join cell_json() results into an output_cells message."""
+    return '{"output_cells": [' + ", ".join(parts) + "]}"
 
 
 @dataclass(slots=True)
@@ -139,8 +127,6 @@ class OutputPixels:
     pixels: list[Pixel]
 
     def to_json(self) -> str:
-        if _native_serialize_pixels is not None:
-            return _native_serialize_pixels(self.pixels)
         parts: list[str] = []
         cc = _color_cache
         for p in self.pixels:
@@ -266,3 +252,60 @@ def from_json(raw: str) -> InputMessage | None:
         return None
     except (json.JSONDecodeError, KeyError, TypeError, IndexError, ValueError):
         return None
+
+
+# How every pty_update from tattoy begins and ends (serde writes the fields in this order).
+# The digits are limited because int() raises an error for thousands of them.
+_PAIR = r"\s*:\s*\[\s*([0-9]{1,9})\s*,\s*([0-9]{1,9})\s*\]"
+_PTY_HEAD = re.compile(r'\s*\{\s*"pty_update"\s*:\s*\{\s*"size"' + _PAIR + r'\s*,\s*"cells"\s*:\s*\[')
+_PTY_TAIL = re.compile(r'\]\s*,\s*"cursor"' + _PAIR + r"\s*\}\s*\}\s*\Z")
+
+
+class LazyPTYUpdate(PTYUpdate):
+    """A PTYUpdate that decodes its cells the first time they are read.
+
+    A full screen takes milliseconds to decode, and most are replaced before anything looks at the text.
+    """
+    __slots__ = ("_raw", "_cells")
+
+    def __init__(self, size: tuple[int, int], cursor: tuple[int, int], raw: str) -> None:
+        self.size = size
+        self.cursor = cursor
+        self._raw: str | None = raw
+        self._cells: list[Cell] = []
+
+    @property
+    def cells(self) -> list[Cell]:  # type: ignore[override]
+        if self._raw is not None:
+            full = from_json(self._raw)
+            self._raw = None
+            if isinstance(full, PTYUpdate):  # otherwise the cells were malformed: treat the screen as blank
+                self._cells = full.cells
+        return self._cells
+
+
+# A cell's character and position, as tattoy writes them
+_CELL_TEXT = re.compile(r'"character"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"coordinates"' + _PAIR)
+
+
+def screen_text(update: PTYUpdate) -> dict[tuple[int, int], str]:
+    """What is on screen, by position, without the spaces."""
+    raw = update._raw if isinstance(update, LazyPTYUpdate) else None
+    if raw is not None and "\\u" not in raw:
+        # Reading only the text is several times quicker than decoding every cell
+        found = _CELL_TEXT.findall(raw)
+        if len(found) == raw.count('"coordinates"'):
+            try:
+                return {(int(x), int(y)): json.loads(f'"{ch}"') if "\\" in ch else ch for ch, x, y in found if ch != " "}
+            except ValueError:
+                pass  # a bad escape: the full decode treats a malformed screen as blank
+    return {cell.coordinates: cell.character for cell in update.cells if cell.character != " "}
+
+
+def read_message(raw: str) -> InputMessage | None:
+    """from_json(), but a screen's cells are left undecoded until needed."""
+    head = _PTY_HEAD.match(raw)
+    tail = _PTY_TAIL.search(raw, max(head.end() - 1, len(raw) - 100)) if head else None
+    if head is None or tail is None:
+        return from_json(raw)  # a resize, or anything unexpected
+    return LazyPTYUpdate((int(head[1]), int(head[2])), (int(tail[1]), int(tail[2])), raw)

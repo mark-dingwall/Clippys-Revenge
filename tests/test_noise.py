@@ -56,10 +56,3 @@ def test_noise3_integer_boundaries():
     for x in [0.0, 1.0, -1.0, 0.999999, 1.000001]:
         val = noise3(x, x, x)
         assert -1.0 <= val <= 1.0, f"noise3({x}, {x}, {x}) = {val}"
-
-
-def test_noise3_python_fallback_matches():
-    """_noise3_python matches noise3 — verifies fallback parity."""
-    from clippy.noise import _noise3_python
-    for x, y, z in [(1.5, 2.3, 0.7), (-1.0, 0.0, 3.5), (100.0, 200.0, 300.0)]:
-        assert _noise3_python(x, y, z) == noise3(x, y, z)

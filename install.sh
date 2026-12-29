@@ -235,6 +235,9 @@ if [ "$LOCAL" = true ]; then
     ok "Copied local files"
 elif [ -d "$INSTALL_DIR/.git" ]; then
     info "Updating existing install..."
+    # Building 1.0.0's Rust module changed this file, which would block the pull.
+    # Harmless once the file has gone.
+    git -C "$INSTALL_DIR" checkout -- native/Cargo.lock 2>/dev/null || true
     if ! git -C "$INSTALL_DIR" pull --ff-only; then
         err "git pull failed in $INSTALL_DIR."
         err "If this is a permissions issue, uninstall and re-install:"

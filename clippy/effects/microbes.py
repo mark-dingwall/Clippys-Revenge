@@ -428,26 +428,15 @@ class MicrobesEffect:
         return 1.0
 
     def _render(self) -> list[OutputMessage]:
-        # cell_colors maps (col, row) -> [top_color, bottom_color]
-        cell_colors: dict[tuple[int, int], list[Color | None]] = {}
-        current_positions: set[tuple[int, int]] = set()  # pixel-space dedup
+        # Two pixels per cell, one above the other. The first microbe to colour a pixel keeps it.
+        pixels: dict[tuple[int, int], Color] = {}
+        colour_pixel = pixels.setdefault
         fade_alpha = self._get_fade_alpha()
         max_x = self._width - 1
         max_y = self._px_height - 1
 
         def _add_pixel(px: int, py: int, color: Color) -> None:
-            pos = (max(0, min(max_x, px)), max(0, min(max_y, py)))
-            if pos in current_positions:
-                return
-            current_positions.add(pos)
-            col, row = pos[0], pos[1] // 2
-            key = (col, row)
-            if key not in cell_colors:
-                cell_colors[key] = [None, None]
-            if pos[1] % 2 == 0:
-                cell_colors[key][0] = color  # top half
-            else:
-                cell_colors[key][1] = color  # bottom half
+            colour_pixel((max(0, min(max_x, px)), max(0, min(max_y, py))), color)
 
         for m in self._microbes:
             if m.next_dash > 0 or m.path_len < 2:
@@ -497,25 +486,31 @@ class MicrobesEffect:
                 else:
                     line_pts = [sample_pts[idx]]
 
-                for lx, ly in line_pts:
-                    for px, py in _thicken_point(lx, ly, sw):
-                        _add_pixel(px, py, color)
+                for pt in line_pts:
+                    if sw == 1:
+                        colour_pixel(pt, color)
+                    elif 2 <= pt[0] <= max_x - 2 and 2 <= pt[1] <= max_y - 2 and sw <= 5:
+                        for px_pos in _thicken_point(pt[0], pt[1], sw):
+                            colour_pixel(px_pos, color)
+                    else:  # near an edge: keep it on screen
+                        for px, py in _thicken_point(pt[0], pt[1], sw):
+                            _add_pixel(px, py, color)
 
-        active_cells: list[Cell] = []
-        for (col, row), (top, bottom) in cell_colors.items():
-            if top is not None and bottom is not None:
-                active_cells.append(Cell(character="\u2580", coordinates=(col, row),
-                                         fg=top, bg=bottom))
-            elif top is not None:
-                active_cells.append(Cell(character="\u2580", coordinates=(col, row),
-                                         fg=top, bg=None))
+        grid: dict[tuple[int, int], Cell] = {}
+        for (x, y), color in pixels.items():
+            pos = (x, y >> 1)
+            if pos in grid:
+                continue  # done with the other half
+            other = pixels.get((x, y ^ 1))
+            if y & 1 and other is None:
+                grid[pos] = Cell("\u2584", pos, color, None)
             else:
-                active_cells.append(Cell(character="\u2584", coordinates=(col, row),
-                                         fg=bottom, bg=None))
+                top, bottom = (other, color) if y & 1 else (color, other)
+                grid[pos] = Cell("\u2580", pos, top, bottom)
 
-        if not active_cells:
+        if not grid:
             return []
-        return [OutputCells(cells=active_cells)]
+        return [OutputCells(cells=list(grid.values()), grid=grid)]
 
     # -- Phase transitions ----------------------------------------------------
 

@@ -33,9 +33,6 @@ python3 -m clippy.launcher --effects fire
 # Custom frame rate (via env var — no --fps flag)
 CLIPPY_FPS=60 python3 -m clippy.launcher --demo fire
 
-# Force Rust acceleration on or off
-python3 -m clippy.launcher --optimised on
-
 # List effects
 python3 -m clippy.launcher --list
 
@@ -58,13 +55,6 @@ python3 -m clippy.launcher --sleep-only
 
 # Pause at startup to read diagnostics
 python3 -m clippy.launcher --startup-pause
-
-# Build optional Rust acceleration module
-pip install maturin
-cd native && maturin develop --release
-
-# Force pure-Python path (for testing/debugging)
-CLIPPY_FORCE_PYTHON=1 python3 -m pytest tests/ -v
 ```
 
 Note: Python might be invoked either with `python3` or `python`, depending on the system. Use `which` if you're not sure.
@@ -81,10 +71,10 @@ User runs `clippy` CLI
 
 **Core modules:**
 
-- `clippy/types.py` — Protocol dataclasses (`Cell`, `Pixel`, `PTYUpdate`, `TTYResize`, `OutputText`, `OutputCells`, `OutputPixels`) and JSON serialization. `from_json()` never raises — returns `None` for any malformed input. Also contains `CursorShakeDetector` (detects 5 x-axis reversals within 60 ticks; has `reset()` to clear state at phase boundaries).
+- `clippy/types.py` — Protocol dataclasses (`Cell`, `Pixel`, `PTYUpdate`, `TTYResize`, `OutputText`, `OutputCells`, `OutputPixels`) and JSON serialization. `from_json()` never raises — returns `None` for any malformed input. `read_message()` is what the harness uses: it takes only the size and cursor from a screen, and `LazyPTYUpdate` decodes the cells when something first reads them (a screen whose cells turn out malformed counts as blank). `screen_text()` gets just the text, faster than decoding. Also contains `CursorShakeDetector` (detects 5 x-axis reversals within 60 ticks; has `reset()` to clear state at phase boundaries).
 - `clippy/harness.py` — `Effect` protocol, `step()` (single-tick test seam), `resolve_fps()` (the shared `CLIPPY_FPS` resolver), and `run()` (threaded stdin/stdout protocol loop with frame-rate control).
 - `clippy/mascot_render.py` — Shared mascot rendering: constants (face geometry, blink/pulse timing) and `render_mascot(visual_state, tick_count, width, height) -> list[Cell]`. Used by both `mascot.py` and `unified.py`.
-- `clippy/unified.py` — `UnifiedEffect` wraps an inner effect class + mascot overlay in a single state machine: `WATCHING → IMMINENT_EARLY → IMMINENT_DEEP → ACTIVE → CACKLING → loop`. Has its own `CursorShakeDetector` (only accepted during WATCHING and ACTIVE phases).
+- `clippy/unified.py` — `UnifiedEffect` wraps an inner effect class + mascot overlay in a single state machine: `WATCHING → IMMINENT_EARLY → IMMINENT_DEEP → ACTIVE → CACKLING → loop`. Has its own `CursorShakeDetector` (only accepted during WATCHING and ACTIVE phases). `_composite()` layers the effect and mascot over the terminal: every visible cell is sent every frame, but only cells that changed are looked at again, and the rest keep last frame's JSON.
 - `clippy/unified_runner.py` — Tattoy plugin entry point. Reads `CLIPPY_EFFECTS` env var (comma-separated), wraps effect class(es) in `UnifiedEffect`, runs protocol loop.
 - `clippy/effects/` — Individual effect plugins. Each has `EFFECT_META` dict (required keys: `name`, `description`; optional: `overlay` for non-destructive overlays like mascot), a class-level `destructive` attribute (default `True`; set `False` for effects that don't overwrite terminal content), `cancel()` method, `is_done` property, and `if __name__ == "__main__": run(Effect())`.
 - `clippy/effects/mascot.py` — Standalone mascot overlay (used only for `--demo mascot`; has its own `CursorShakeDetector`). In tattoy mode, mascot rendering is handled by `UnifiedEffect`.
@@ -98,9 +88,10 @@ User runs `clippy` CLI
 - `clippy/ide_template.py` — Generates a fake VS Code-style Python editor background for `--demo` mode. Effects render on top, visually destroying the code.
 - `bin/clippy` — Shell wrapper that sets `PYTHONPATH` and runs `clippy.launcher.main()` via `python3 -c`. Not `python3 -m`, which would load the `clippy/` package from the current directory first.
 - `install.sh` / `uninstall.sh` — Install to `~/.local/share/clippys-revenge`, symlink `bin/clippy` to `~/.local/bin/clippy`.
-- `native/` — Optional Rust (PyO3) extension module `clippy_native`. Contains `Cargo.toml`, `pyproject.toml` (maturin), and `src/lib.rs`. Provides `serialize_cells`, `serialize_pixels`, `tint_color`, `fade_color`, `noise3`, `compute_heat`, and `native_version`. Build with `cd native && maturin develop --release`. All functions have pure-Python fallbacks; the native module is never required. Use `CLIPPY_FORCE_PYTHON=1` to disable native dispatch. To add a new Rust function: implement in `lib.rs`, register in the `clippy_native` pymodule, add try-import at the call site with Python fallback.
 
 **Effect protocol:** Defined formally in `harness.py` as a `typing.Protocol`. Every effect class implements: `on_pty_update(PTYUpdate)`, `on_resize(TTYResize)`, `tick() -> list[OutputMessage]`, `cancel()`, and `is_done` property.
+
+**Fast frames:** an effect can pass `OutputCells(cells, grid=...)`, where `grid` is a dict of position → `Cell` with one cell per position. Layering then skips any `Cell` that is the same object as last frame. Make a new `Cell` when its look changes, never edit one already sent, and pass a new `grid` dict each frame. `grid` is optional: without it the effect still works, just more slowly. `tests/test_layering.py` checks all this.
 
 **Testing seam:** `step(effect, messages) -> list[str]` is the primary test surface for effects — it parses messages, dispatches callbacks, calls tick, and returns serialized JSON. No threading involved. Use this instead of `run()` for effect unit tests.
 
@@ -133,13 +124,10 @@ The golden files in `tests/golden/` are the source of truth for wire format.
 - `CLIPPY_FPS` env var overrides frame rate; `resolve_fps()` is the single source of truth used by both the harness scheduler and sleep-only timing. `CLIPPY_LOG_LEVEL` controls log verbosity
 - `CLIPPY_EFFECTS` env var (comma-separated) tells `unified_runner.py` which effect(s) to load
 - `CLIPPY_INTERVAL` env var overrides idle time between effect cycles (default `300` = 5 min)
-- `CLIPPY_FORCE_PYTHON` env var (`1`/`true`/`yes`) disables native module dispatch
 - `CLIPPY_COLOR_COMPAT` env var — `on`/`off` forces colour conversion on or off. By default it is on only when `TERM_PROGRAM=Apple_Terminal` and `COLORTERM=truecolor`
-- `CLIPPY_NO_TOAST` env var (`1`/`true`/`yes`) suppresses the startup mode toast
 - `CLIPPY_SHAKE` env var — `off` to disable cursor-shake detection, or a positive integer to set reversal threshold (default `5`)
 - `CLIPPY_SLEEP_ONLY` env var (`1`/`true`/`yes`) — screensaver mode: any `PTYUpdate` or `TTYResize` restarts the idle countdown (`UnifiedEffect._reset_idle()`), and the WATCHING shake-summon is disabled. Read at call time in `UnifiedEffect.__init__` (not module level — module-level reads break `monkeypatch.setenv` in tests). No-op in demo mode. Sleep-only timing uses the effective FPS, rounds the interval up, and accounts for the harness's immediate post-dispatch tick so an effect never fires early. The windup is only observable when `CLIPPY_INTERVAL > 10`; shorter intervals may skip directly to the highest elapsed phase
 - A waiting-phase `TTYResize` updates `UnifiedEffect`'s saved PTY snapshot. Inner effects initialize from `PTYUpdate` and ignore resize while IDLE, so the resized snapshot must be forwarded when the next inner effect starts
-- If `cargo` is available, the launcher builds `clippy_native` on first run into `~/.cache/clippys-revenge/native/<python ABI>-<machine>-<source hash>/` and adds that folder to `PYTHONPATH` for plugins. It never uses site-packages, where Homebrew and Linux distributions block `pip install`. A `.failed` file next to it stops a failed build repeating until `--optimised on`. A `clippy_native` already installed in the Python (e.g. by `maturin develop`) is used first
 - Active theme persisted in `~/.cache/clippys-revenge/theme.json`; user-imported themes stored in `~/.cache/clippys-revenge/themes/*.json`
 - Theme palette written to `~/.cache/clippys-revenge/palette.toml` (258 entries: ANSI 0-15 from theme, 16-231 standard xterm 6x6x6 cube, 232-255 standard grayscale, plus foreground/background)
 - `default_palette.toml` is generated from `default_theme()` — to update it, run `theme_to_palette_toml(default_theme())` and write the output

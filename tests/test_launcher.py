@@ -300,8 +300,7 @@ class TestMain:
         assert "It looks like" in err
 
     def test_no_tattoy(self, capsys):
-        with mock.patch("clippy.launcher.find_tattoy", return_value=None), \
-             mock.patch("clippy.launcher._try_build_native", return_value=False):
+        with mock.patch("clippy.launcher.find_tattoy", return_value=None):
             assert main(["--effects", "fire"]) == 1
         captured = capsys.readouterr()
         assert "tattoy not found" in captured.err
@@ -467,40 +466,6 @@ class TestMain:
         assert os.environ.get("CLIPPY_EFFECTS") == "fire"
         err = capsys.readouterr().err
         assert "Ignoring unknown" in err
-
-    def test_optimised_off(self):
-        """--optimised off skips native build."""
-        with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
-             mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
-             mock.patch("clippy.launcher._try_build_native") as mock_build, \
-             mock.patch("time.sleep"), \
-             mock.patch("os.execvp"):
-            main(["--effects", "fire", "--optimised", "off"])
-
-        mock_build.assert_not_called()
-
-    def test_optimised_on_success(self):
-        """--optimised on with native available proceeds."""
-        with mock.patch("clippy.launcher.find_tattoy", return_value="/usr/bin/tattoy"), \
-             mock.patch("clippy.launcher.generate_config", return_value="/tmp/test.toml"), \
-             mock.patch("clippy.launcher._stage_unified_runner", return_value="/tmp/unified_runner.py"), \
-             mock.patch("clippy.launcher._try_build_native", return_value=True), \
-             mock.patch("time.sleep"), \
-             mock.patch("os.execvp"):
-            result = main(["--effects", "fire", "--optimised", "on"])
-
-        assert result == 0
-
-    def test_optimised_on_missing(self, capsys):
-        """--optimised on with native unavailable exits 1 with instructions."""
-        with mock.patch("clippy.launcher._try_build_native", return_value=False):
-            result = main(["--effects", "fire", "--optimised", "on"])
-
-        assert result == 1
-        err = capsys.readouterr().err
-        assert "It looks like" in err
-        assert "maturin" in err
 
 
 # ---------------------------------------------------------------------------
@@ -702,7 +667,7 @@ class TestAltTDiscoverability:
     def test_startup_shows_keybinding(self, capsys):
         from clippy.launcher import _show_startup
         with mock.patch("time.sleep"):
-            _show_startup(["fire"], {"fire": {}}, False, False)
+            _show_startup(["fire"], {"fire": {}})
         err = capsys.readouterr().err
         assert "ALT+T" in err
 

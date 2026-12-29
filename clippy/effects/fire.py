@@ -171,31 +171,27 @@ def heat_to_char(heat: float) -> str:
     return " "
 
 
-_CLIPPY_FORCE_PYTHON = os.environ.get("CLIPPY_FORCE_PYTHON", "").lower() in ("1", "true", "yes")
+def _dim_color(c: Color, factor: float) -> Color:
+    """Dim a color by a factor, preserving alpha."""
+    return (c[0] * factor, c[1] * factor, c[2] * factor, c[3])
 
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import compute_heat as _native_compute_heat
-    else:
-        raise ImportError("forced")
-    _HAS_NATIVE_HEAT = True
-except ImportError:
-    _native_compute_heat = None
-    _HAS_NATIVE_HEAT = False
 
-try:
-    if not _CLIPPY_FORCE_PYTHON:
-        from clippy_native import tint_color as _dim_color, fade_color as _fade_color
-    else:
-        raise ImportError("forced")
-except ImportError:
-    def _dim_color(c: Color, factor: float) -> Color:  # type: ignore[misc]
-        """Dim a color by a factor, preserving alpha."""
-        return (c[0] * factor, c[1] * factor, c[2] * factor, c[3])
+def _fade_color(c: Color, alpha: float) -> Color:
+    """Adjust the alpha of a color."""
+    return (c[0], c[1], c[2], c[3] * alpha)
 
-    def _fade_color(c: Color, alpha: float) -> Color:  # type: ignore[misc]
-        """Adjust the alpha of a color."""
-        return (c[0], c[1], c[2], c[3] * alpha)
+
+# Heat index → colour of a burning cell's background
+_BURN_BG: list[Color] = [_dim_color(c, 0.6) for c in _HEAT_LUT]
+
+CHARRED_FG: Color = (0.15, 0.1, 0.08, 1.0)
+CHARRED_BG: Color = (0.05, 0.03, 0.02, 1.0)
+
+
+def _charred_cell(ch: str, pos: tuple[int, int]) -> Cell:
+    if ch == " ":
+        return Cell(" ", pos, None, None)
+    return Cell(ch, pos, CHARRED_FG, CHARRED_BG)
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +243,9 @@ class FireEffect:
         self._clear_count = 0
         self._burning_count = 0
         self._charred_count = 0
-        self._charred_positions: set[tuple[int, int]] = set()
+        # Each charred position's cell, replaced only when its glyph changes
+        self._charred_positions: dict[tuple[int, int], Cell] = {}
+        self._burning_cells: dict[tuple[int, int], Cell] = {}  # reused while they look the same
 
         # Ember and smoke state
         self._is_ember: list[list[bool]] = []
@@ -287,6 +285,7 @@ class FireEffect:
         self._frontier.clear()
         self._burning_positions.clear()
         self._charred_positions.clear()
+        self._burning_cells.clear()
         self._ember_positions.clear()
         self._clear_count = width * height
         self._burning_count = 0
@@ -403,7 +402,8 @@ class FireEffect:
         self._heat = []
         self._frontier = set()
         self._burning_positions = set()
-        self._charred_positions = set()
+        self._charred_positions = {}
+        self._burning_cells = {}
         self._ember_positions = set()
         self._clear_count = 0
         self._burning_count = 0
@@ -467,7 +467,7 @@ class FireEffect:
                         self._ember_positions.add((x, y))
                     elif old_charred_tier[y][x] < len(CHARRED_TIERS):
                         self._charred_count += 1
-                        self._charred_positions.add((x, y))
+                        self._charred_positions[(x, y)] = _charred_cell(old_charred[y][x], (x, y))
                         remaining = max(1, old_decay_interval[y][x] - (self._tick_count - old_last_decay_tick[y][x]))
                         heapq.heappush(self._decay_heap, (
                             self._tick_count + remaining, x, y
@@ -541,11 +541,11 @@ class FireEffect:
                 else:
                     tier = self._rng.randint(0, len(CHARRED_TIERS) // 2 - 1)
                     self._charred_tier[y][x] = tier
-                    self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[tier])
+                    ch = self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[tier])
                     self._decay_interval[y][x] = self._rng.randint(DECAY_MIN_TICKS, DECAY_MAX_TICKS)
                     self._last_decay_tick[y][x] = self._tick_count
                     self._charred_count += 1
-                    self._charred_positions.add((x, y))
+                    self._charred_positions[(x, y)] = _charred_cell(ch, (x, y))
                     heapq.heappush(self._decay_heap, (
                         self._tick_count + self._decay_interval[y][x], x, y
                     ))
@@ -561,7 +561,8 @@ class FireEffect:
             self._charred_tier[y][x] = tier
             self._last_decay_tick[y][x] = self._tick_count
             if tier < len(CHARRED_TIERS):
-                self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[tier])
+                ch = self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[tier])
+                self._charred_positions[(x, y)] = _charred_cell(ch, (x, y))
                 heapq.heappush(self._decay_heap, (
                     self._tick_count + self._decay_interval[y][x], x, y
                 ))
@@ -569,7 +570,7 @@ class FireEffect:
                 self._charred_count -= 1
                 to_remove.append((x, y))
         for pos in to_remove:
-            self._charred_positions.discard(pos)
+            del self._charred_positions[pos]
 
     def _update_embers(self) -> None:
         """Flicker embers and emit smoke; extinguish aged embers."""
@@ -596,10 +597,10 @@ class FireEffect:
             self._ember_count -= 1
             self._ember_positions.discard((x, y))
             self._charred_tier[y][x] = EMBER_EXTINGUISH_TIER
-            self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[EMBER_EXTINGUISH_TIER])
+            ch = self._charred_char[y][x] = self._rng.choice(CHARRED_TIERS[EMBER_EXTINGUISH_TIER])
             self._decay_interval[y][x] = self._rng.randint(DECAY_MIN_TICKS, DECAY_MAX_TICKS)
             self._last_decay_tick[y][x] = self._tick_count
-            self._charred_positions.add((x, y))
+            self._charred_positions[(x, y)] = _charred_cell(ch, (x, y))
             self._charred_count += 1
             heapq.heappush(self._decay_heap, (
                 self._tick_count + self._decay_interval[y][x], x, y
@@ -651,9 +652,6 @@ class FireEffect:
         values from the main RNG.  Tracks hot cells via a bool grid + list
         (avoids per-cell tuple hashing).
         """
-        if _HAS_NATIVE_HEAT and self._burning_positions:
-            return self._compute_heat_native()
-
         heat = self._heat
         w = self._width
         is_hot = self._is_hot
@@ -705,23 +703,33 @@ class FireEffect:
         row_top = max(0, min_y - margin)
         heat_rng = self._heat_rng
         heat_rng.seed(self._tick_count)
+        random_bits, random_float = heat_rng.getrandbits, heat_rng.random
         for y in range(max_y - 1, row_top - 1, -1):
+            state_row = cell_state[y]
             heat_row = heat[y]
             heat_below = heat[y + 1]
             is_hot_row = is_hot[y]
             any_heat = False
             # Even columns: full propagation with RNG
             for x in range(col_lo & ~1, col_hi, 2):
-                drift = heat_rng.randint(-1, 1)
-                src_x = max(0, min(w - 1, x + drift))
-                decay = heat_rng.random() * HEAT_DECAY_MAX
-                val = max(heat_row[x], heat_below[src_x] - decay)
+                # x + randint(-1, 1), written out because this runs thousands of times a frame
+                drift = random_bits(2)
+                while drift == 3:
+                    drift = random_bits(2)
+                src_x = x + drift - 1
+                if src_x < 0:
+                    src_x = 0
+                elif src_x >= w:
+                    src_x = w - 1
+                val = heat_below[src_x] - random_float() * HEAT_DECAY_MAX
+                if heat_row[x] > val:
+                    val = heat_row[x]
                 if val > 0.0:
                     heat_row[x] = val
                     if not is_hot_row[x]:
                         is_hot_row[x] = True
                         hot_list.append((x, y))
-                    if val > 0.02 and cell_state[y][x] == CLEAR:
+                    if val > 0.02 and state_row[x] == CLEAR:
                         shimmer.append((x, y))
                     any_heat = True
             # Odd columns: nearest-neighbor fill (no RNG), alternating direction
@@ -735,72 +743,11 @@ class FireEffect:
                     if not is_hot_row[x]:
                         is_hot_row[x] = True
                         hot_list.append((x, y))
-                    if val > 0.02 and cell_state[y][x] == CLEAR:
+                    if val > 0.02 and state_row[x] == CLEAR:
                         shimmer.append((x, y))
                     any_heat = True
             if not any_heat:
                 break
-
-        self._hot_list = hot_list
-        self._shimmer_cells = shimmer
-
-    def _compute_heat_native(self) -> None:
-        """Native Rust implementation of _compute_heat."""
-        w = self._width
-        h = self._height
-
-        # Flatten 2D grids to 1D
-        heat_flat = [self._heat[y][x] for y in range(h) for x in range(w)]
-        is_hot_flat = [self._is_hot[y][x] for y in range(h) for x in range(w)]
-        ignition_flat = [self._ignition_tick[y][x] for y in range(h) for x in range(w)]
-        state_flat = [self._cell_state[y][x] for y in range(h) for x in range(w)]
-
-        burning = list(self._burning_positions)
-
-        # Compute bounding box
-        min_x = w
-        max_x = 0
-        min_y = h
-        max_y = 0
-        for x, y in burning:
-            if x < min_x:
-                min_x = x
-            if x > max_x:
-                max_x = x
-            if y < min_y:
-                min_y = y
-            if y > max_y:
-                max_y = y
-
-        # Pre-generate random values matching the Python RNG sequence
-        margin = 15
-        col_lo = max(0, min_x - margin) & ~1
-        col_hi = min(w, max_x + margin + 1)
-        n_rows = max(0, max_y - 1 - max(0, min_y - margin) + 1)
-        n_even_cols = max(0, (col_hi - col_lo + 1) // 2)
-        n_randoms = n_rows * n_even_cols
-
-        heat_rng = self._heat_rng
-        heat_rng.seed(self._tick_count)
-        drift_vals = [heat_rng.randint(-1, 1) for _ in range(n_randoms)]
-        decay_vals = [heat_rng.random() * HEAT_DECAY_MAX for _ in range(n_randoms)]
-
-        heat_flat, is_hot_flat, hot_list, shimmer = _native_compute_heat(
-            heat_flat, is_hot_flat,
-            self._hot_list, burning,
-            ignition_flat, state_flat,
-            self._tick_count, w, h,
-            BURN_DURATION, HEAT_DECAY_MAX,
-            drift_vals, decay_vals,
-            min_x, max_x, min_y, max_y,
-        )
-
-        # Unflatten back to 2D
-        for y in range(h):
-            row_offset = y * w
-            for x in range(w):
-                self._heat[y][x] = heat_flat[row_offset + x]
-                self._is_hot[y][x] = is_hot_flat[row_offset + x]
 
         self._hot_list = hot_list
         self._shimmer_cells = shimmer
@@ -814,50 +761,40 @@ class FireEffect:
         whose content changed since last frame.  Ghost erasure handles
         cleanup of vacated positions.
         """
-        buf: dict[tuple[int, int], Cell] = {}
         fade_alpha = self._get_fade_alpha()
         w, h = self._width, self._height
 
         # -- Build buffer of all currently visible cells --
 
         # Charred cells (background layer)
-        for x, y in self._charred_positions:
-            ch = self._charred_char[y][x]
-            if ch == " ":
-                buf[(x, y)] = Cell(
-                    character=" ", coordinates=(x, y), fg=None, bg=None,
-                )
-            else:
-                fg: Color = (0.15, 0.1, 0.08, 1.0)
-                bg: Color = (0.05, 0.03, 0.02, 1.0)
-                if fade_alpha < 1.0:
-                    fg = _fade_color(fg, fade_alpha)
-                    bg = _fade_color(bg, fade_alpha)
-                buf[(x, y)] = Cell(
-                    character=ch, coordinates=(x, y), fg=fg, bg=bg,
-                )
+        buf = self._charred_positions.copy()
+        if fade_alpha < 1.0:
+            for pos, cell in buf.items():
+                if cell.fg is not None and cell.bg is not None:
+                    buf[pos] = Cell(cell.character, pos, _fade_color(cell.fg, fade_alpha), _fade_color(cell.bg, fade_alpha))
 
         if self._burning_count > 0:
             # BURNING cells (overwrite charred at same position if needed)
-            for x, y in self._burning_positions:
-                h_val = self._heat[y][x]
-                color = heat_to_color(h_val)
+            heat = self._heat
+            kept = self._burning_cells
+            for pos in self._burning_positions:
+                h_val = heat[pos[1]][pos[0]]
+                idx = int(h_val * 255.0)
+                fg = _HEAT_LUT[idx]
                 ch = heat_to_char(h_val)
-                fg = color
-                bg = _dim_color(color, 0.6)
                 if fade_alpha < 1.0:
-                    fg = _fade_color(fg, fade_alpha)
-                    bg = _fade_color(bg, fade_alpha)
-                buf[(x, y)] = Cell(
-                    character=ch, coordinates=(x, y), fg=fg, bg=bg,
-                )
+                    buf[pos] = Cell(ch, pos, _fade_color(fg, fade_alpha), _fade_color(_BURN_BG[idx], fade_alpha))
+                    continue
+                old = kept.get(pos)
+                if old is None or old.fg is not fg or old.character != ch:
+                    kept[pos] = old = Cell(ch, pos, fg, _BURN_BG[idx])
+                buf[pos] = old
 
             # Heat shimmer — CLEAR cells with heat above threshold
             for x, y in self._shimmer_cells:
-                h_val = self._heat[y][x]
-                color = heat_to_color(h_val)
+                h_val = heat[y][x]
                 ch = heat_to_char(h_val)
-                fg = color
+                fg = heat_to_color(h_val)
                 if fade_alpha < 1.0:
                     fg = _fade_color(fg, fade_alpha)
                 buf[(x, y)] = Cell(
@@ -896,7 +833,7 @@ class FireEffect:
 
         if not cells:
             return []
-        return [OutputCells(cells=cells)]
+        return [OutputCells(cells=cells, grid=buf)]
 
     def _get_fade_alpha(self) -> float:
         if self._phase == Phase.CANCEL_FADING:
