@@ -175,11 +175,12 @@ def _import_native(folder: Path | None = None) -> bool:
     """Whether clippy_native loads, for this process and the plugins it starts."""
     if folder is not None:
         path = str(folder)
+        # First, so a broken clippy_native installed in Python can't hide this one.
         if path not in sys.path:
-            sys.path.append(path)
+            sys.path.insert(0, path)
         existing = os.environ.get("PYTHONPATH", "")
         if path not in existing.split(os.pathsep):
-            os.environ["PYTHONPATH"] = existing + (os.pathsep if existing else "") + path
+            os.environ["PYTHONPATH"] = path + (os.pathsep if existing else "") + existing
     importlib.invalidate_caches()
     try:
         import clippy_native  # noqa: F401
@@ -208,17 +209,21 @@ def _build_native(target: Path, log: IO[str]) -> None:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "-q",
              "--target", str(_native_cache() / "maturin"), "maturin"],
+            # `-m` would run a pip.py from the user's current folder.
+            cwd=_native_cache(),
             stdout=log, stderr=log, timeout=60, check=True,
         )
         maturin = _find_maturin()
         if not maturin:
             raise OSError("pip did not install the maturin program")
 
+    # Kept until a build succeeds, so a retry carries on after a timeout.
+    build_dir = _native_cache() / "build"
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".build-") as tmp:
         subprocess.run(
             [maturin, "build", "--release", "--locked", "-i", sys.executable, "--out", tmp],
             cwd=Path(__file__).resolve().parent.parent / "native",
-            env=dict(os.environ, CARGO_TARGET_DIR=str(Path(tmp) / "target")),
+            env=dict(os.environ, CARGO_TARGET_DIR=str(build_dir)),
             stdout=log, stderr=log, timeout=180, check=True,
         )
         wheel = next(Path(tmp).glob("*.whl"), None)
@@ -229,6 +234,7 @@ def _build_native(target: Path, log: IO[str]) -> None:
             archive.extractall(module)
         shutil.rmtree(target, ignore_errors=True)
         module.rename(target)
+    shutil.rmtree(build_dir, ignore_errors=True)
 
 
 def _try_build_native(retry: bool = False) -> bool:
@@ -510,12 +516,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from clippy.effects import discover_effects
-    effects = discover_effects()
-    selectable = {k: v for k, v in effects.items() if not v.get("overlay")}
-    overlays   = {k: v for k, v in effects.items() if     v.get("overlay")}
 
     # --list (overlays excluded) — no native build needed
     if args.list:
+        selectable = {k: v for k, v in discover_effects().items() if not v.get("overlay")}
         if not selectable:
             _print_clippy_message(
                 "It looks like you're trying to wreak havoc!",
@@ -564,6 +568,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         using_native = not force_python and _try_build_native()
+
+    # After the above: effects choose between Rust and Python when imported.
+    effects = discover_effects()
+    selectable = {k: v for k, v in effects.items() if not v.get("overlay")}
+    overlays   = {k: v for k, v in effects.items() if     v.get("overlay")}
 
     # --shake handling
     if args.shake is not None:
