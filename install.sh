@@ -160,7 +160,8 @@ py_minor="${py_version##*.}"
 if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 10 ]; }; then
     err "Python 3.10+ required (found $py_version)."
     if [[ "${OSTYPE:-}" == darwin* ]]; then
-        err "On macOS:  brew install python"
+        err "Get a newer one from https://www.python.org/downloads/"
+        err "or with Homebrew (https://brew.sh):  brew install python"
     fi
     exit 1
 fi
