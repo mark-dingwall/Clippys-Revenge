@@ -100,7 +100,7 @@ class Machine:
 
     def run(self, code: str, *args: str) -> tuple[str, str]:
         env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin), PYTHONPATH=str(ROOT),
-                   FAKE_SITE=str(self.site))
+                   FAKE_SITE=str(self.site), PIP_NO_INDEX="1")  # no downloads
         result = subprocess.run([sys.executable, "-S", "-c", code, *args], cwd=self.cwd, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
         return result.stdout.strip(), result.stderr
@@ -185,7 +185,7 @@ def test_never_runs_code_from_the_current_folder(machine):
     (machine.cwd / "pip.py").write_text("open('ran', 'w').close()")
     machine.load()
     log = machine.home / ".cache/clippys-revenge/logs/native-build.log"
-    assert "pip" in log.read_text()  # it did try
+    assert "'pip', 'install'" in log.read_text()  # it did try, and failed offline
     assert [p.name for p in machine.cwd.iterdir()] == ["pip.py"]
 
 
