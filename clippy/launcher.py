@@ -6,6 +6,7 @@ runs demo mode, or execs tattoy with the selected effect(s).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib
 import importlib.metadata
@@ -194,32 +195,29 @@ def _find_maturin() -> str | None:
     result = shutil.which("maturin")
     if result:
         return result
-    for folder in (Path.home() / ".local", _native_cache() / "maturin"):
-        binary = folder / "bin" / "maturin"
-        if binary.is_file() and os.access(binary, os.X_OK):
-            return str(binary)
+    user_bin = Path.home() / ".local" / "bin" / "maturin"
+    if user_bin.is_file() and os.access(user_bin, os.X_OK):
+        return str(user_bin)
     return None
 
 
 def _build_native(target: Path, log: IO[str]) -> None:
     """Build the Rust module into *target*. Raises if any step fails."""
-    maturin = _find_maturin()
-    if not maturin:
-        # --target keeps it out of the user's Python, and works where that is blocked.
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q",
-             "--target", str(_native_cache() / "maturin"), "maturin"],
-            # `-m` would run a pip.py from the user's current folder.
-            cwd=_native_cache(),
-            stdout=log, stderr=log, timeout=60, check=True,
-        )
-        maturin = _find_maturin()
-        if not maturin:
-            raise OSError("pip did not install the maturin program")
-
     # Kept until a build succeeds, so a retry carries on after a timeout.
     build_dir = _native_cache() / "build"
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".build-") as tmp:
+        maturin = _find_maturin()
+        if not maturin:
+            # --target keeps it out of the user's Python, and works where that is
+            # blocked. --no-user because pip can be set to --user by default.
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-user",
+                 "--target", str(Path(tmp) / "maturin"), "maturin"],
+                # `-m` would run a pip.py from the user's current folder.
+                cwd=_native_cache(),
+                stdout=log, stderr=log, timeout=60, check=True,
+            )
+            maturin = str(Path(tmp) / "maturin" / "bin" / "maturin")
         subprocess.run(
             [maturin, "build", "--release", "--locked", "-i", sys.executable, "--out", tmp],
             cwd=Path(__file__).resolve().parent.parent / "native",
@@ -262,24 +260,27 @@ def _try_build_native(retry: bool = False) -> bool:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("w") as log:
-            try:
-                _build_native(target, log)
-                if not _import_native(target):
-                    raise OSError("the module was built but does not load")
-            except Exception as e:
-                print(f"\n{e}", file=log)
-                raise
+        with (_native_cache() / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Another launch may have built it, or failed to, while this one waited.
+            if not (target.is_dir() and _import_native(target)):
+                if failed.exists() and not retry:
+                    return False
+                with log_path.open("w") as log:
+                    try:
+                        _build_native(target, log)
+                        if not _import_native(target):
+                            raise OSError("the module was built but does not load")
+                    except Exception as e:
+                        print(f"\n{e}", file=log)
+                        failed.touch()
+                        raise
+            failed.unlink(missing_ok=True)
     except (subprocess.SubprocessError, OSError, zipfile.BadZipFile):
-        try:
-            failed.touch()
-        except OSError:
-            pass
         print("  Build failed. Continuing in pure Python mode.", file=sys.stderr)
         print(f"  Details: {log_path}", file=sys.stderr)
         print("  Try again with: clippy --optimised on", file=sys.stderr)
         return False
-    failed.unlink(missing_ok=True)
     print("  Done! Rust acceleration active.", file=sys.stderr)
     return True
 
