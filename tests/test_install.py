@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
+import pty
+import select
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -36,3 +39,141 @@ def test_local_install_into_empty_home(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (home / ".local/share/clippys-revenge/clippy/launcher.py").is_file()
     assert os.access(bin_dir / "clippy", os.X_OK)
+
+
+# ---------------------------------------------------------------------------
+# macOS: Homebrew's Python hidden behind Apple's older one
+# ---------------------------------------------------------------------------
+
+COMMENT = "# Added by Clippy's Revenge installer: put Homebrew first"
+
+
+class Mac:
+    """A pretend Mac: an old python3 first on PATH and Homebrew's after it."""
+
+    def __init__(self, tmp_path: Path):
+        self.source, self.home = tmp_path / "source", tmp_path / "home"
+        self.apple, self.brew = tmp_path / "apple", tmp_path / "homebrew" / "bin"
+        for folder in (self.source, self.home, self.apple, self.brew):
+            folder.mkdir(parents=True)
+        for script in ("install.sh", "uninstall.sh"):
+            shutil.copy(ROOT / script, self.source)
+        for folder in ("bin", "clippy"):
+            shutil.copytree(ROOT / folder, self.source / folder,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self._stub(self.apple / "python3", 'case "$2" in *print*) echo 3.9 ;; *) exit 1 ;; esac')
+        self._stub(self.apple / "xcode-select", "exit 0")
+        self._stub(self.apple / "tattoy", "exit 0")
+        self._stub(self.brew / "brew", f"echo 'export PATH=\"{self.brew}:$PATH\"'")
+        (self.brew / "python3").symlink_to(sys.executable)
+        self.line = f'eval "$({self.brew}/brew shellenv)"'
+
+    @staticmethod
+    def _stub(path: Path, body: str) -> None:
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def run(self, script: str, *args: str, answer: str = "", shell: str = "/bin/zsh") -> tuple[int, str]:
+        """Run a script on its own terminal, giving `answer` to the Homebrew prompt."""
+        path = f"{self.home}/.local/bin:{self.apple}:/usr/bin:/bin:{self.brew}"
+        env = dict(os.environ, HOME=str(self.home), TMPDIR=str(self.home),
+                   PATH=path, SHELL=shell, OSTYPE="darwin25")
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve("/bin/bash", ["bash", str(self.source / script), *args], env)
+        output, answered, end = b"", False, time.monotonic() + 60
+        try:
+            while select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                output += data
+                if not answered and b"it? [y/N]" in output:
+                    os.write(fd, answer.encode() + b"\n")
+                    answered = True
+            else:
+                os.kill(pid, 9)
+        finally:
+            os.close(fd)
+            status = os.waitpid(pid, 0)[1]
+        return os.waitstatus_to_exitcode(status), output.decode()
+
+
+@pytest.fixture
+def mac(tmp_path):
+    if not os.access("/bin/bash", os.X_OK):
+        pytest.skip("needs bash")
+    if os.geteuid() == 0:
+        pytest.skip("the installer asks root an extra question")
+    return Mac(tmp_path)
+
+
+@pytest.mark.parametrize("shell,existing,expected", [
+    ("/bin/zsh", None, ".zprofile"),
+    ("/bin/bash", None, ".bash_profile"),
+    ("/bin/bash", ".bash_login", ".bash_login"),
+    ("/bin/bash", ".profile", ".profile"),
+])
+def test_homebrew_line_is_added_then_undone(mac, shell, existing, expected):
+    before = "# mine\n\nexport A=1\n" if existing else ""
+    if existing:
+        (mac.home / existing).write_text(before)
+    rc_file = mac.home / expected
+
+    code, output = mac.run("install.sh", "--from-local", answer="y", shell=shell)
+    assert code == 0, output
+    assert rc_file.read_text() == f"{before}\n{COMMENT}\n{mac.line}\n"
+    assert (mac.home / ".local/bin/clippy").is_symlink()
+
+    code, output = mac.run("uninstall.sh", answer="y")
+    assert code == 0, output
+    assert "may" in output and "break" in output
+    assert rc_file.read_text() == before
+
+
+@pytest.mark.parametrize("answer", ["", "n"])
+def test_homebrew_line_is_not_added_without_a_yes(mac, answer):
+    code, output = mac.run("install.sh", "--from-local", answer=answer)
+    assert code == 1
+    assert mac.line in output
+    assert not (mac.home / ".zprofile").exists()
+    assert not (mac.home / ".local").exists()
+
+
+def test_existing_homebrew_line_is_not_repeated(mac):
+    rc_file = mac.home / ".zprofile"
+    rc_file.write_text(mac.line + "\n")
+    code, output = mac.run("install.sh", "--from-local")
+    assert code == 0, output
+    assert rc_file.read_text() == mac.line + "\n"
+
+
+@pytest.mark.parametrize("answer", ["", "n"])
+def test_uninstall_keeps_homebrew_line_without_a_yes(mac, answer):
+    rc_file = mac.home / ".zprofile"
+    rc_file.write_text(f"\n{COMMENT}\n{mac.line}\n")
+    code, output = mac.run("uninstall.sh", answer=answer)
+    assert code == 0, output
+    assert rc_file.read_text() == f"\n{COMMENT}\n{mac.line}\n"
+
+
+def test_uninstall_never_touches_the_users_own_homebrew_line(mac):
+    rc_file = mac.home / ".zprofile"
+    rc_file.write_text(mac.line + "\n")
+    code, output = mac.run("uninstall.sh", answer="y")
+    assert code == 0, output
+    assert "Remove it?" not in output
+    assert rc_file.read_text() == mac.line + "\n"
+
+
+def test_uninstall_edits_through_a_symlink(mac):
+    dotfile = mac.home / "dotfiles-zprofile"
+    dotfile.write_text(f"a\n\n{COMMENT}\n{mac.line}\nb\n")
+    (mac.home / ".zprofile").symlink_to(dotfile)
+    code, output = mac.run("uninstall.sh", answer="y")
+    assert code == 0, output
+    assert (mac.home / ".zprofile").is_symlink()
+    assert dotfile.read_text() == "a\nb\n"

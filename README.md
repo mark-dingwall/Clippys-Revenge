@@ -51,7 +51,9 @@ The Python that ships with Apple's command line tools is too old, so use [Homebr
 brew install python tattoy-org/tap/tattoy
 ```
 
-Then install Clippy as above. In Apple's Terminal, Clippy converts tattoy's colours to a form it can show. If that causes trouble, turn it off with `CLIPPY_COLOR_COMPAT=off clippy`. See the [macOS notes](docs/macos-color-debug.md).
+Then install Clippy as above. If your PATH still finds Apple's Python first, the installer offers to fix that.
+
+In Apple's Terminal, Clippy converts tattoy's colours to a form it can show. If that causes trouble, turn it off with `CLIPPY_COLOR_COMPAT=off clippy`. See the [macOS notes](docs/macos-color-debug.md).
 
 ## Quick Start
 
@@ -74,7 +76,7 @@ clippy
 ~/.local/share/clippys-revenge/uninstall.sh
 ```
 
-This removes the install directory, symlink, and cache (`~/.cache/clippys-revenge`).
+This removes the install directory, symlink, and cache (`~/.cache/clippys-revenge`). If the installer put Homebrew first on your PATH, it asks whether to undo that too (default: no).
 
 Or, if you've lost the file:
 
